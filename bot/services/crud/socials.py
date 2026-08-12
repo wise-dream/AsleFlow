@@ -1,82 +1,105 @@
-from sqlalchemy import select
+"""Publishing targets (Telegram channels). Every query is scoped to the owner."""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from bot.models.models import SocialAccount
 
-ALLOWED_FIELDS = {
-    "platform", "channel_name", "channel_id", "channel_type", 
-    "access_token", "telegram_chat_id"
-}
+from bot.models import Post, PostStatus, SocialAccount
 
-async def create_social_account(session: AsyncSession, **kwargs) -> SocialAccount:
-    account = SocialAccount(**kwargs)
-    session.add(account)
-    await session.commit()
-    await session.refresh(account)
-    return account
+TELEGRAM = "telegram"
+TITLE_MAX = 100
 
-async def get_social_account_by_id(session: AsyncSession, account_id: int) -> SocialAccount | None:
-    result = await session.execute(select(SocialAccount).where(SocialAccount.id == account_id))
-    return result.scalar_one_or_none()
 
-async def get_all_social_accounts(session: AsyncSession) -> list[SocialAccount]:
-    result = await session.execute(select(SocialAccount))
-    return result.scalars().all()
+class AccountBusyError(Exception):
+    """A post of this account is being sent right now."""
 
-async def get_social_accounts_by_user_id(session: AsyncSession, user_id: int) -> list[SocialAccount]:
-    result = await session.execute(select(SocialAccount).where(SocialAccount.user_id == user_id))
-    return result.scalars().all()
 
-async def update_social_account(session: AsyncSession, account_id: int, **kwargs) -> SocialAccount | None:
-    account = await get_social_account_by_id(session, account_id)
-    if not account:
-        return None
-    for key, value in kwargs.items():
-        if key in ALLOWED_FIELDS:
-            setattr(account, key, value)
-    await session.commit()
-    await session.refresh(account)
-    return account
+async def list_accounts(session: AsyncSession, user_id: int) -> list[SocialAccount]:
+    result = await session.scalars(
+        select(SocialAccount)
+        .where(SocialAccount.user_id == user_id)
+        .order_by(SocialAccount.created_at, SocialAccount.id)
+    )
+    return list(result)
 
-async def delete_social_account(session: AsyncSession, account_id: int) -> bool:
-    account = await get_social_account_by_id(session, account_id)
-    if not account:
-        return False
-    await session.delete(account)
-    await session.commit()
-    return True
 
-async def get_social_account_by_platform_and_channel(
-    session: AsyncSession, user_id: int, platform: str, channel_id: str
+async def get_account(session: AsyncSession, user_id: int, account_id: int) -> SocialAccount | None:
+    return await session.scalar(
+        select(SocialAccount).where(
+            SocialAccount.id == account_id, SocialAccount.user_id == user_id
+        )
+    )
+
+
+async def upsert_telegram_channel(
+    session: AsyncSession,
+    *,
+    user_id: int,
+    chat_id: int,
+    title: str,
+    username: str | None,
+    checked_at: datetime,
+) -> tuple[SocialAccount, bool]:
+    """Connect a channel, or refresh it if it is already connected."""
+    account = await session.scalar(
+        select(SocialAccount).where(
+            SocialAccount.user_id == user_id,
+            SocialAccount.platform == TELEGRAM,
+            SocialAccount.chat_id == chat_id,
+        )
+    )
+    created = account is None
+    if account is None:
+        account = SocialAccount(user_id=user_id, platform=TELEGRAM, chat_id=chat_id, title=title)
+        session.add(account)
+    account.title = title[:255]
+    account.username = username
+    account.is_valid = True
+    account.last_error = None
+    account.rights_checked_at = checked_at
+    await session.flush()
+    return account, created
+
+
+async def rename_account(
+    session: AsyncSession, user_id: int, account_id: int, title: str
 ) -> SocialAccount | None:
-    result = await session.execute(
-        select(SocialAccount).where(
-            SocialAccount.user_id == user_id,
-            SocialAccount.platform == platform,
-            SocialAccount.channel_id == channel_id
+    account = await get_account(session, user_id, account_id)
+    if account is None:
+        return None
+    account.title = title[:TITLE_MAX]
+    await session.flush()
+    return account
+
+
+async def record_check(
+    session: AsyncSession,
+    account: SocialAccount,
+    *,
+    ok: bool,
+    error: str | None,
+    checked_at: datetime,
+) -> None:
+    account.is_valid = ok
+    account.last_error = None if ok else error
+    account.rights_checked_at = checked_at
+    await session.flush()
+
+
+async def delete_account(session: AsyncSession, user_id: int, account_id: int) -> bool:
+    account = await get_account(session, user_id, account_id)
+    if account is None:
+        return False
+    sending = await session.scalar(
+        select(func.count(Post.id)).where(
+            Post.social_account_id == account.id, Post.status == PostStatus.PUBLISHING
         )
     )
-    return result.scalar_one_or_none()
-
-async def get_social_accounts_by_platform(session: AsyncSession, user_id: int, platform: str) -> list[SocialAccount]:
-    result = await session.execute(
-        select(SocialAccount).where(
-            SocialAccount.user_id == user_id,
-            SocialAccount.platform == platform
-        )
-    )
-    return result.scalars().all()
-
-async def get_social_account_by_telegram_chat_id(session: AsyncSession, telegram_chat_id: str) -> SocialAccount | None:
-    result = await session.execute(
-        select(SocialAccount).where(SocialAccount.telegram_chat_id == telegram_chat_id)
-    )
-    return result.scalar_one_or_none()
-
-async def get_social_accounts_by_channel_type(session: AsyncSession, user_id: int, channel_type: str) -> list[SocialAccount]:
-    result = await session.execute(
-        select(SocialAccount).where(
-            SocialAccount.user_id == user_id,
-            SocialAccount.channel_type == channel_type
-        )
-    )
-    return result.scalars().all()
+    if sending:
+        raise AccountBusyError
+    await session.delete(account)
+    await session.flush()
+    return True

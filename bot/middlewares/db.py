@@ -1,22 +1,31 @@
+"""One database session per update; committed when the handler succeeds."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from typing import Any
+
 from aiogram import BaseMiddleware
-from db.connection import AsyncSessionLocal
-from typing import Callable, Awaitable, Dict, Any
-from aiogram.types import Update
-from sqlalchemy.ext.asyncio import AsyncSession
+from aiogram.types import TelegramObject
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
 
 class DatabaseSessionMiddleware(BaseMiddleware):
+    def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
+        self._sessions = sessions
+
     async def __call__(
         self,
-        handler: Callable[[Update, Dict[str, Any]], Awaitable[Any]],
-        event: Update,
-        data: Dict[str, Any]
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: dict[str, Any],
     ) -> Any:
-        async with AsyncSessionLocal() as session:
+        async with self._sessions() as session:
+            data["session"] = session
             try:
-                data['session'] = session
-                response = await handler(event, data)
-                await session.commit()  # Явный коммит после успешного хендлера
-                return response
-            except Exception as e:
-                await session.rollback()  # Откат при ошибке
+                result = await handler(event, data)
+            except Exception:
+                await session.rollback()
                 raise
+            await session.commit()
+            return result
