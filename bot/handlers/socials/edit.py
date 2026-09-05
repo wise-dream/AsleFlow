@@ -66,12 +66,16 @@ async def check_account(
     try:
         info = await verify_channel(callback.bot, account.chat_id, user.telegram_id)  # type: ignore[arg-type]
     except ChannelCheckError as exc:
-        await record_check(
-            session, account, ok=False, error=t(f"accounts.check.{exc.code}"), checked_at=clock()
-        )
+        if exc.code not in ChannelCheckError.INCONCLUSIVE:
+            await record_check(
+                session,
+                account,
+                ok=False,
+                error=t(f"accounts.check.{exc.code}"),
+                checked_at=clock(),
+            )
         await callback.answer(t(f"accounts.check.{exc.code}"), show_alert=True)
     else:
-        account.title = info.title
         account.username = info.username
         await record_check(session, account, ok=True, error=None, checked_at=clock())
         await callback.answer(t("accounts.check.ok"), show_alert=True)

@@ -136,6 +136,7 @@
   "posts.error.in_past": "That time is in the past.",
   "posts.error.too_far": "That time is more than a year ahead.",
   "posts.error.account_not_found": "The channel is no longer connected.",
+  "posts.error.channel_invalid": "The bot cannot post to this channel right now. Open 📢 Channels and press «Check rights».",
   "posts.error.not_found": "Post not found.",
   "posts.error.invalid_state": "The post cannot be changed now.",
   "posts.error.post_error": "Something went wrong with this post.",
@@ -171,5 +172,6 @@
   "newpost.expired": "This dialog has expired. Start again with /new.",
   "notify.published": "✅ Post #{id} «{topic}» was published in «{channel}».",
   "notify.failed": "❌ Post #{id} «{topic}» was not published in «{channel}». Nothing was sent.\n<i>{error}</i>",
-  "notify.unknown": "⚠️ Post #{id} «{topic}»: Telegram's answer was lost, so the post may or may not be in «{channel}».\n<i>{error}</i>\n\nCheck the channel and tell me what you see. AsleFlow will not re-send it by itself."
+  "notify.unknown": "⚠️ Post #{id} «{topic}»: Telegram's answer was lost, so the post may or may not be in «{channel}».\n<i>{error}</i>\n\nCheck the channel and tell me what you see. AsleFlow will not re-send it by itself.",
+  "notify.late_sent": "⚠️ Telegram confirmed after all that an earlier attempt of post #{id} «{topic}» reached «{channel}». The post had already moved on (now: {status}), so «{channel}» may have two copies. Please check it."
 }

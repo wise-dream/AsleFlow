@@ -17,7 +17,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Select, func, select, update
+from sqlalchemy import Select, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -57,6 +57,12 @@ class InvalidInputError(PostError):
 
 class AccountUnavailableError(PostError):
     code = "account_not_found"
+
+
+class ChannelInvalidError(PostError):
+    """The bot may not post to the channel (last rights check failed)."""
+
+    code = "channel_invalid"
 
 
 class ResolveAction(enum.StrEnum):
@@ -140,6 +146,8 @@ async def create_post(
     )
     if account is None:
         raise AccountUnavailableError
+    if not account.is_valid:
+        raise ChannelInvalidError
     content = _check_content(content)
     post = Post(
         social_account_id=account.id,
@@ -202,6 +210,7 @@ async def schedule_post(
     session: AsyncSession, user_id: int, post_id: int, *, when: datetime, now: datetime
 ) -> Post:
     when = check_schedule_time(when, now)
+    await _require_valid_channel(session, user_id, post_id)
     return await _transition(
         session,
         user_id,
@@ -249,6 +258,7 @@ async def resolve_unknown(
             "last_error": None,
         }
     elif action == ResolveAction.RETRY:
+        await _require_valid_channel(session, user_id, post_id)
         values = {
             "status": PostStatus.SCHEDULED,
             "scheduled_time": now,
@@ -262,9 +272,28 @@ async def resolve_unknown(
     return await _transition(session, user_id, post_id, unknown, values)
 
 
-async def delete_post(session: AsyncSession, user_id: int, post_id: int) -> None:
+async def _require_valid_channel(session: AsyncSession, user_id: int, post_id: int) -> None:
+    """Refuse to queue a post for a channel whose last rights check failed. (If
+    the channel goes bad after this, the publisher fails the post unsent.)"""
     post = await get_post(session, user_id, post_id)
-    if post.status is PostStatus.PUBLISHING:
+    if not post.social_account.is_valid:
+        raise ChannelInvalidError
+
+
+async def delete_post(session: AsyncSession, user_id: int, post_id: int) -> None:
+    """One conditional DELETE. If the publisher holds the row (claim in
+    progress), the DELETE waits for it and then re-checks the status, so a post
+    that is being sent is never deleted out from under the publisher."""
+    deleted = await session.scalar(
+        delete(Post)
+        .where(
+            Post.id == post_id,
+            Post.social_account_id.in_(_owned(user_id)),
+            Post.status != PostStatus.PUBLISHING,
+        )
+        .returning(Post.id)
+        .execution_options(synchronize_session=False)
+    )
+    if deleted is None:
+        post = await get_post(session, user_id, post_id)  # raises PostNotFoundError
         raise InvalidStateError(post.status)
-    await session.delete(post)
-    await session.flush()

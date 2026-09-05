@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from bot.services.schedule import TimeFormatError, is_valid_timezone, parse_publish_time
+from bot.services.schedule import TimeFormatError, is_valid_timezone, parse_publish_time, zone
 
 ALMATY = ZoneInfo("Asia/Almaty")  # UTC+5, no DST
 
@@ -52,7 +52,26 @@ def test_bad_input(text):
 
 
 @pytest.mark.parametrize(
-    ("name", "ok"), [("Asia/Almaty", True), ("UTC", True), ("Mars/Olympus", False), ("EST", False)]
+    ("text", "tz"),
+    [("9999-12-31 23:59", "America/New_York"), ("0001-01-01 00:00", "Asia/Almaty")],
+)
+def test_dates_outside_the_datetime_range_are_bad_input(text, tz):
+    with pytest.raises(TimeFormatError):
+        parse_publish_time(text, ZoneInfo(tz), at(2027, 1, 1))
+
+
+@pytest.mark.parametrize(
+    ("name", "ok"),
+    [
+        ("Asia/Almaty", True),
+        ("UTC", True),
+        ("Mars/Olympus", False),
+        ("EST", False),
+        ("Europe", False),  # a directory in the tz database: IsADirectoryError
+        ("../etc/passwd", False),
+        ("x" * 5000, False),
+    ],
 )
 def test_timezone_names(name, ok):
     assert is_valid_timezone(name) is ok
+    assert isinstance(zone(name, "UTC"), ZoneInfo)  # never raises, falls back to the default

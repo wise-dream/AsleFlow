@@ -20,17 +20,24 @@ class TimeFormatError(ValueError):
     pass
 
 
+# ZoneInfo raises more than ZoneInfoNotFoundError for odd names: ValueError for
+# malformed keys, IsADirectoryError (an OSError) for "Europe", and so on.
+_ZONE_ERRORS = (ZoneInfoNotFoundError, ValueError, OSError)
+
+
 def zone(name: str | None, default: str) -> ZoneInfo:
     try:
         return ZoneInfo(name or default)
-    except (ZoneInfoNotFoundError, ValueError):
+    except _ZONE_ERRORS:
         return ZoneInfo(default)
 
 
 def is_valid_timezone(name: str) -> bool:
+    if len(name) > 64:
+        return False
     try:
         ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError):
+    except _ZONE_ERRORS:
         return False
     return "/" in name or name == "UTC"
 
@@ -67,7 +74,7 @@ def parse_publish_time(text: str, tz: ZoneInfo, now: datetime) -> datetime:
             if parts.get("y") is None and candidate <= local_now:
                 candidate = datetime.combine(day.replace(year=year + 1), at, tzinfo=tz)
             return candidate.astimezone(UTC)
-        except ValueError as exc:  # 31.02, 25:00, 29.02 in a non-leap year...
+        except (ValueError, OverflowError) as exc:  # 31.02, 25:00, year 9999 in UTC-5...
             raise TimeFormatError(raw) from exc
     raise TimeFormatError(raw)
 

@@ -30,10 +30,11 @@ class PublisherRunner:
         if self._task is None:
             self._task = asyncio.create_task(self._run(), name="publisher")
 
-    async def stop(self, grace_seconds: float = 60) -> None:
-        """Let the current cycle finish (a send in flight completes and is
-        recorded), then stop. Cancel only if that takes longer than `grace_seconds`;
-        an interrupted send is later reported as `unknown`, never re-sent."""
+    async def stop(self, grace_seconds: float = 45) -> None:
+        """Let a send in flight complete and be recorded, then stop (the cycle
+        checks the stop flag before each claim). Cancel only if that takes longer
+        than `grace_seconds`; an interrupted send is later reported as `unknown`,
+        never re-sent."""
         self._stop.set()
         if self._task is None:
             return
@@ -49,7 +50,7 @@ class PublisherRunner:
         logger.info("publisher started (interval %ss)", self._interval)
         while not self._stop.is_set():
             try:
-                await self._publisher.run_cycle()
+                await self._publisher.run_cycle(stopping=self._stop.is_set, progress=self._beat)
             except Exception:  # keep the loop alive; the next cycle retries
                 logger.exception("publish cycle failed")
             else:

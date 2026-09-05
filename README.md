@@ -25,7 +25,11 @@ Verified with the test suite and a Docker Compose smoke run. It has not yet been
 - **Honest delivery semantics.** Telegram offers no idempotency key, so the bot does not claim exactly-once. A post is sent automatically at most once. Results that might have gone through (timeouts, 5xx, a crash mid-send) become `unknown`, and the operator decides. The rules are in [`delivery.py`](bot/services/publishing/delivery.py), explained in [ARCHITECTURE.md](docs/ARCHITECTURE.md#delivery-semantics) and covered by [`test_publisher.py`](tests/test_publisher.py).
 - **Safe concurrent publishing.** Posts are claimed with `FOR UPDATE SKIP LOCKED` and a fencing token, and the attempt is logged before the request goes out. In the test, four publishers over 30 posts send exactly 30 messages; with the row lock removed, the same test sends 51 (`test_concurrent_publishers_send_each_post_exactly_once`).
 - **Tests against real infrastructure behaviour.** Every test runs on PostgreSQL with the schema built by Alembic, and `alembic check` guards against drift. The bot talks HTTP to a [fake Telegram Bot API](tests/fake_telegram.py), so aiogram's real error mapping is exercised. The fake can create a message and then lose the answer: the exact ambiguous case.
-- **Least trust.** The bot is private (allowlist, fail-closed configuration). Every query is scoped to the operator. Channel rights come from `getChatMember`, not from the client. Values substituted into messages are HTML-escaped by default.
+- **Least trust.**
+  - The bot is private: an allowlist, private chats only, fail-closed configuration.
+  - Every query is scoped to the operator.
+  - Channel rights come from `getChatMember`, not from the client. Posts for a channel that failed its rights check are never sent.
+  - Values substituted into messages are HTML-escaped by default.
 
 ## Architecture
 
@@ -84,6 +88,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs:
 - Delivery is at most once. An `unknown` result needs a person to check the channel, because the Bot API cannot read channel history.
 - Polling must run as a single instance. Extra publisher instances would be safe, but they are not split into a separate service yet.
 - Operators are a flat allowlist with no roles. Each operator sees only their own channels and posts.
+- The operator's rights in a channel are checked when it is connected and on "Check rights", not before every send. If an operator loses admin rights in a channel, their queued posts still go out until the next check.
 - Compose does not back up PostgreSQL.
 
 ## Documentation

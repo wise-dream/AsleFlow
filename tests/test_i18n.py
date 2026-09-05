@@ -55,6 +55,7 @@ DYNAMIC = (
             "in_past",
             "too_far",
             "account_not_found",
+            "channel_invalid",
             "not_found",
             "invalid_state",
             "post_error",

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.models import Post, PostStatus, SocialAccount
@@ -53,9 +53,12 @@ async def upsert_telegram_channel(
     )
     created = account is None
     if account is None:
-        account = SocialAccount(user_id=user_id, platform=TELEGRAM, chat_id=chat_id, title=title)
+        # The Telegram title is the default name; after that the name is the
+        # operator's (rename), and checks or reconnects do not overwrite it.
+        account = SocialAccount(
+            user_id=user_id, platform=TELEGRAM, chat_id=chat_id, title=title[:TITLE_MAX]
+        )
         session.add(account)
-    account.title = title[:255]
     account.username = username
     account.is_valid = True
     account.last_error = None
@@ -90,15 +93,18 @@ async def record_check(
 
 
 async def delete_account(session: AsyncSession, user_id: int, account_id: int) -> bool:
+    """Delete a channel and its posts, unless one of them is being sent.
+
+    The channel's post rows are locked first. A claim in progress makes this
+    wait and then shows up as `publishing`; once the rows are locked, the
+    publisher (SKIP LOCKED) cannot claim them before the delete commits."""
     account = await get_account(session, user_id, account_id)
     if account is None:
         return False
-    sending = await session.scalar(
-        select(func.count(Post.id)).where(
-            Post.social_account_id == account.id, Post.status == PostStatus.PUBLISHING
-        )
+    statuses = await session.scalars(
+        select(Post.status).where(Post.social_account_id == account.id).with_for_update()
     )
-    if sending:
+    if PostStatus.PUBLISHING in set(statuses):
         raise AccountBusyError
     await session.delete(account)
     await session.flush()

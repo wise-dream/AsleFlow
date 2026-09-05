@@ -9,10 +9,11 @@ from __future__ import annotations
 
 from functools import lru_cache
 from typing import Annotated
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from bot.services.schedule import is_valid_timezone
 
 SUPPORTED_LOCALES = ("en", "ru")
 
@@ -97,10 +98,8 @@ class Settings(BaseSettings):
     @field_validator("default_timezone")
     @classmethod
     def _known_timezone(cls, value: str) -> str:
-        try:
-            ZoneInfo(value)
-        except (ZoneInfoNotFoundError, ValueError) as exc:
-            raise ValueError(f"Unknown DEFAULT_TIMEZONE: {value}") from exc
+        if not is_valid_timezone(value):
+            raise ValueError(f"Unknown DEFAULT_TIMEZONE: {value} (expected e.g. Europe/Berlin)")
         return value
 
     @field_validator("openai_api_key")

@@ -94,6 +94,7 @@ def build_publisher(
         retry_base=timedelta(seconds=settings.publish_retry_base_seconds),
         retry_max=timedelta(seconds=settings.publish_retry_max_seconds),
         request_timeout=settings.telegram_request_timeout_seconds,
+        allowed_owner_ids=settings.allowed_user_ids,
     )
     return Publisher(
         bot, sessions, config, clock=clock, notifier=make_notifier(bot, settings.default_locale)
