@@ -24,6 +24,7 @@ regexes = [
   '''asleflow:asleflow-test-only@''',
   '''asleflow:asleflow-ci@''',
   '''asleflow:password@''',
+  '''USER:PASS@''',
   '''\$\{POSTGRES_PASSWORD''',
   '''\$\{REDIS_PASSWORD''',
 ]
