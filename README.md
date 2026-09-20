@@ -99,4 +99,4 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs:
 
 ## License
 
-No license has been chosen yet, so all rights are reserved by the author.
+[MIT](LICENSE).
