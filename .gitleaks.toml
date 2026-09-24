@@ -1,0 +1,30 @@
+# gitleaks configuration: default rules plus the leak types this project has
+# actually had (a database URL with an embedded password).
+[extend]
+useDefault = true
+
+[[rules]]
+id = "url-with-credentials"
+description = "URL with an embedded user:password"
+regex = '''[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@'"]+:[^\s@'"]{4,}@[^\s'"]+'''
+
+[[rules]]
+id = "telegram-bot-token"
+description = "Telegram bot token"
+regex = '''\b[0-9]{8,10}:[A-Za-z0-9_-]{35}\b'''
+
+[[rules]]
+id = "openai-api-key"
+description = "OpenAI API key"
+regex = '''\bsk-(proj-)?[A-Za-z0-9_-]{20,}'''
+
+[allowlist]
+description = "Throwaway credentials of local/CI test databases and documentation placeholders"
+regexes = [
+  '''asleflow:asleflow-test-only@''',
+  '''asleflow:asleflow-ci@''',
+  '''asleflow:password@''',
+  '''USER:PASS@''',
+  '''\$\{POSTGRES_PASSWORD''',
+  '''\$\{REDIS_PASSWORD''',
+]
