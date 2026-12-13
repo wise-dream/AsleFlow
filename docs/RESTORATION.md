@@ -22,7 +22,7 @@ Everything below was found on 2026-12-10 and re-checked during the restoration.
 - **Silently broken cache.** The Redis user cache read a removed column, swallowed the error and never cached anything.
 - **Silent fake AI.** Without an API key, "AI generation" returned canned template text.
 - **Overstated description.** The repository description promised n8n integration, mailings and analytics. None of them existed.
-- **Leaked credential.** A hard-coded database URL with a password was committed in 2025. It is treated as compromised.
+- **Leaked credential.** A hard-coded database URL with a password was committed in 2025. The server it pointed to was decommissioned in December 2026, so the credential no longer opens anything. The CI secret scan now has a rule for this kind of leak.
 
 ## What changed
 
@@ -61,4 +61,4 @@ Automated workflows will be designed again in stage 2, on top of the publisher.
 ## Not carried over
 
 - **Data in the 2025 database.** The new schema starts empty. There was never a production deployment to migrate from.
-- **The 2025 git history.** It is untouched on the original branches. Whether to keep, rewrite or archive it is the owner's decision.
+- **Nothing from the 2025 history was rewritten.** The prototype stays in the history and under the tag `v1`.
