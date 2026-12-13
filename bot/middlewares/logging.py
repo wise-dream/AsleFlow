@@ -1,30 +1,40 @@
+"""Logs one line per update: type, sender id and handling time. Message text
+is never logged (it may be a draft post)."""
+
+from __future__ import annotations
+
 import logging
 import time
+from collections.abc import Awaitable, Callable
+from typing import Any
+
 from aiogram import BaseMiddleware
-from aiogram.types import Update, Message, CallbackQuery
-from typing import Callable, Awaitable, Dict, Any
+from aiogram.types import TelegramObject, Update, User
 
-logger = logging.getLogger("bot")
+logger = logging.getLogger("bot.updates")
 
-class LoggingMiddleware(BaseMiddleware):
-    async def __call__(self, handler: Callable, event: Update, data: Dict[str, Any]) -> Any:
+
+class UpdateLoggingMiddleware(BaseMiddleware):
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: dict[str, Any],
+    ) -> Any:
+        update_id = event.update_id if isinstance(event, Update) else None
+        kind = event.event_type if isinstance(event, Update) else type(event).__name__
+        sender: User | None = data.get("event_from_user")
+        started = time.monotonic()
         try:
-            user_id = None
-            if hasattr(event, 'message') and isinstance(event.message, Message):
-                user_id = event.message.from_user.id
-                logger.info(f"[Message] from={user_id} text={event.message.text}")
-            elif hasattr(event, 'callback_query') and isinstance(event.callback_query, CallbackQuery):
-                user_id = event.callback_query.from_user.id
-                logger.info(f"[CallbackQuery] from={user_id} data={event.callback_query.data}")
-            else:
-                logger.info(f"[Update] type={type(event).__name__}")
-
-            start = time.monotonic()
-            result = await handler(event, data)
-            duration = time.monotonic() - start
-            logger.info(f"Handled in {duration:.3f}s")
-            return result
-
-        except Exception as e:
-            logger.exception(f"Exception while processing update: {e}")
+            return await handler(event, data)
+        except Exception:
+            logger.exception("update %s (%s) from %s failed", update_id, kind, sender and sender.id)
             raise
+        finally:
+            logger.info(
+                "update %s (%s) from %s handled in %.3fs",
+                update_id,
+                kind,
+                sender and sender.id,
+                time.monotonic() - started,
+            )

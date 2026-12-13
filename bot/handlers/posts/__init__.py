@@ -1,12 +1,9 @@
 from aiogram import Router
 
-from .post import register_posts_handler
-from .add import register_add_post_handlers
-from .edit import register_edit_post_handlers
+from . import add, edit, post
 
-def register_posts_handlers(dp):
-    router = Router()
-    register_posts_handler(router)
-    register_add_post_handlers(router)
-    register_edit_post_handlers(router)
-    dp.include_router(router) 
+
+def build_router() -> Router:
+    router = Router(name="posts")
+    router.include_routers(post.router.build(), add.router.build(), edit.router.build())
+    return router

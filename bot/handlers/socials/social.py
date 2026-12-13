@@ -1,63 +1,40 @@
-from aiogram.types import Message, CallbackQuery
+from __future__ import annotations
+
+from aiogram import F
 from aiogram.filters import Command
-from aiogram import F, Router
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, Message
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from bot.keyboards.inline.socials import get_accounts_keyboard
-from bot.services.crud.socials import get_social_accounts_by_user_id
+from bot.handlers.common import Routes, show
+from bot.i18n import Translator
+from bot.keyboards.accounts import accounts_list
+from bot.keyboards.callbacks import AccountCb
+from bot.models import User
+from bot.services.crud.socials import list_accounts
 
-router = Router()
-
-
-async def social_accounts_handler(message: Message, session, i18n, user, **_):
-    accounts = await get_social_accounts_by_user_id(session, user.id)
-
-    if not accounts:
-        await message.answer(
-            i18n.get("accounts.none"),
-            reply_markup=get_accounts_keyboard(i18n, [])
-        )
-        return
-
-    lines = [
-        f"🔗 <b>{acc.channel_name or '-'}</b> ({acc.platform.upper() if acc.platform else '-'})"
-        for acc in accounts
-    ]
-
-    text = i18n.get("accounts.list") + "\n\n" + "\n".join(lines)
-
-    await message.answer(
-        text,
-        reply_markup=get_accounts_keyboard(i18n, accounts),
-        parse_mode="HTML"
-    )
+router = Routes("accounts-list")
 
 
-async def social_accounts_back_handler(callback: CallbackQuery, session, i18n, user, **_):
+async def accounts_text(session: AsyncSession, user: User, t: Translator):
+    accounts = await list_accounts(session, user.id)
+    text = t("accounts.list") if accounts else t("accounts.none")
+    return text, accounts_list(t, accounts)
+
+
+@router.message(Command("accounts"))
+async def accounts_command(
+    message: Message, state: FSMContext, session: AsyncSession, user: User, t: Translator
+) -> None:
+    await state.clear()
+    text, markup = await accounts_text(session, user, t)
+    await message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(AccountCb.filter(F.action == "list"))
+async def accounts_back(
+    callback: CallbackQuery, session: AsyncSession, user: User, t: Translator
+) -> None:
     await callback.answer()
-    accounts = await get_social_accounts_by_user_id(session, user.id)
-
-    if not accounts:
-        await callback.message.edit_text(
-            i18n.get("accounts.none"),
-            reply_markup=get_accounts_keyboard(i18n, [])
-        )
-        return
-
-    lines = [
-        f"🔗 <b>{acc.channel_name or '-'}</b> ({acc.platform.upper() if acc.platform else '-'})"
-        for acc in accounts
-    ]
-    text = i18n.get("accounts.list") + "\n\n" + "\n".join(lines)
-
-    await callback.message.edit_text(
-        text,
-        reply_markup=get_accounts_keyboard(i18n, accounts),
-        parse_mode="HTML"
-    )
-
-
-def register_social_accounts_handler(router: Router):
-    router.message.register(social_accounts_handler, Command("accounts"))
-    router.message.register(social_accounts_handler, F.text.lower().contains("accounts"))
-    router.message.register(social_accounts_handler, F.text.lower().contains("аккаунт"))
-    router.callback_query.register(social_accounts_back_handler, F.data == "accounts:back")
+    text, markup = await accounts_text(session, user, t)
+    await show(callback, text, markup)

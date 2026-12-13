@@ -1,48 +1,33 @@
-from aiogram import BaseMiddleware
-from aiogram.types import Message, Update
-from typing import Any, Callable, Awaitable, Dict
-import os
-import json
-import logging
+"""Chooses the reply language: the operator's choice, else Telegram's
+language_code, else DEFAULT_LOCALE. Exposes `t` (Translator) to handlers."""
 
-logger = logging.getLogger(__name__)
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from aiogram import BaseMiddleware
+from aiogram.types import TelegramObject
+
+from bot.i18n import Translator, load_catalogs
+
 
 class I18nMiddleware(BaseMiddleware):
-    def __init__(self, default_locale='en'):
-        self.default_locale = default_locale
-        self.locales_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'locales'))
-        self.translations = {}
-        self._load_locales()
+    def __init__(self, default_locale: str) -> None:
+        self._default = default_locale
 
-    def _load_locales(self):
-        if not os.path.exists(self.locales_path):
-            logger.warning(f"Locales folder does not exist: {self.locales_path}")
-            return
-
-        for fname in os.listdir(self.locales_path):
-            if fname.endswith('.json'):
-                lang = fname.split('.')[0]
-                try:
-                    with open(os.path.join(self.locales_path, fname), encoding='utf-8') as f:
-                        self.translations[lang] = json.load(f)
-                except Exception as e:
-                    logger.exception(f"Failed to load translation for {lang}: {e}")
-
-    async def __call__(self, handler: Callable, event: Update, data: Dict[str, Any]) -> Any:
-        message: Message = data.get('event_message') or getattr(event, 'message', None)
-
-        # 1. Попробовать из профиля пользователя
-        user_lang = data.get("user").language if data.get("user") and getattr(data["user"], "language", None) else None
-
-        # 2. Или из Telegram профиля
-        if not user_lang and message and message.from_user and message.from_user.language_code:
-            user_lang = message.from_user.language_code[:2]
-
-        # 3. Или дефолт
-        if user_lang not in self.translations:
-            user_lang = self.default_locale
-
-        data['locale'] = user_lang
-        data['i18n'] = self.translations.get(user_lang, {})
-
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: dict[str, Any],
+    ) -> Any:
+        catalogs = load_catalogs()
+        user = data.get("user")
+        sender = data.get("event_from_user")
+        locale = user.language if user is not None and user.language else None
+        if locale is None and sender is not None and sender.language_code:
+            code = sender.language_code[:2]
+            locale = code if code in catalogs else None
+        data["t"] = Translator(locale or self._default, catalogs)
         return await handler(event, data)

@@ -1,316 +1,252 @@
-from aiogram.types import Message, CallbackQuery
+"""Post list, post card and the actions on it."""
+
+from __future__ import annotations
+
+from datetime import datetime, time, timedelta
+
+from aiogram import F
 from aiogram.filters import Command
-from aiogram import F, Router
-from sqlalchemy.future import select
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, Message
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from bot.keyboards.inline.posts import get_posts_keyboard, get_post_actions_keyboard, get_post_filter_keyboard
-from bot.services.crud.post import (
-    get_post_by_id, 
-    get_posts_by_status, 
-    delete_post as crud_delete_post,
-    update_post as crud_update_post
+from bot.config import Settings
+from bot.handlers.common import EditPostStates, Routes, reply, show, user_tz
+from bot.i18n import Translator
+from bot.keyboards.callbacks import PostCb, ResolveCb, ScheduleCb
+from bot.keyboards.menus import cancel_only
+from bot.keyboards.posts import (
+    PAGE_SIZE,
+    confirm_delete,
+    post_actions,
+    posts_list,
+    schedule_presets,
 )
-from bot.services.publishing import PublishingService
-from bot.models.models import Post, UserWorkflow
+from bot.models import Post, User
+from bot.services.crud import post as posts
+from bot.services.schedule import format_local
+from bot.views import post_card, posts_header
 
-router = Router()
-
-
-async def get_posts_by_user_id(session, user_id: int, status_filter: str = None) -> list[Post]:
-    """Получение постов пользователя с опциональной фильтрацией по статусу.
-    Для совместимости с постами без user_workflow_id дополнительно фильтруем по SocialAccount.user_id.
-    """
-    from bot.models.models import SocialAccount
-    query = (
-        select(Post)
-        .outerjoin(UserWorkflow, Post.user_workflow_id == UserWorkflow.id)
-        .outerjoin(SocialAccount, Post.social_account_id == SocialAccount.id)
-        .where(
-            (UserWorkflow.user_id == user_id) | (SocialAccount.user_id == user_id)
-        )
-    )
-    
-    if status_filter and status_filter != "all":
-        query = query.where(Post.status == status_filter)
-    
-    query = query.order_by(Post.created_at.desc())
-    result = await session.execute(query)
-    return result.scalars().all()
+router = Routes("posts-view")
 
 
-def format_posts_stats_text(posts, i18n):
-    counts = {"pending": 0, "scheduled": 0, "published": 0, "failed": 0}
-    for p in posts:
-        if p.status in counts:
-            counts[p.status] += 1
-    lines = []
-    if counts["pending"]:
-        lines.append(i18n.get("post.stats.pending", "⏳ Ожидание: {count}").format(count=counts["pending"]))
-    if counts["scheduled"]:
-        lines.append(i18n.get("post.stats.scheduled", "📅 Запланированы: {count}").format(count=counts["scheduled"]))
-    if counts["published"]:
-        lines.append(i18n.get("post.stats.published", "✅ Опубликованы: {count}").format(count=counts["published"]))
-    if counts["failed"]:
-        lines.append(i18n.get("post.stats.failed", "❌ Неудачные: {count}").format(count=counts["failed"]))
-    return "\n".join(lines)
-
-
-async def posts_handler(message: Message, session, i18n, user, **_):
-    """Главный обработчик постов"""
-    posts = await get_posts_by_user_id(session, user.id)
-
-    if not posts:
-        await message.answer(
-            i18n.get("posts.none", "📝 У вас пока нет постов."),
-            reply_markup=get_posts_keyboard(i18n, [])
-        )
-        return
-
-    text = format_posts_stats_text(posts, i18n)
-
-    await message.answer(
-        text,
-        reply_markup=get_posts_keyboard(i18n, posts[:10]),  # Показываем первые 10
-        parse_mode="HTML"
+async def list_screen(
+    session: AsyncSession, user: User, t: Translator, page: int
+) -> tuple[str, object]:
+    page = max(page, 0)
+    items = await posts.list_posts(session, user.id, limit=PAGE_SIZE + 1, offset=page * PAGE_SIZE)
+    counts = await posts.count_by_status(session, user.id)
+    return posts_header(t, counts), posts_list(
+        t, items[:PAGE_SIZE], page=page, has_more=len(items) > PAGE_SIZE
     )
 
 
-async def posts_back_handler(callback: CallbackQuery, session, i18n, user, **_):
-    """Возврат к списку постов"""
+async def card_screen(
+    session: AsyncSession, user: User, t: Translator, settings: Settings, post: Post, page: int = 0
+) -> tuple[str, object]:
+    return post_card(t, post, user_tz(user, settings)), post_actions(t, post, page)
+
+
+@router.message(Command("posts"))
+async def posts_command(
+    message: Message, state: FSMContext, session: AsyncSession, user: User, t: Translator
+) -> None:
+    await state.clear()
+    text, markup = await list_screen(session, user, t, 0)
+    await message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(PostCb.filter(F.action == "list"))
+async def posts_page(
+    callback: CallbackQuery, callback_data: PostCb, session: AsyncSession, user: User, t: Translator
+) -> None:
     await callback.answer()
-    posts = await get_posts_by_user_id(session, user.id)
-
-    if not posts:
-        await callback.message.edit_text(
-            i18n.get("posts.none", "📝 У вас пока нет постов."),
-            reply_markup=get_posts_keyboard(i18n, [])
-        )
-        return
-
-    text = format_posts_stats_text(posts, i18n)
-
-    await callback.message.edit_text(
-        text,
-        reply_markup=get_posts_keyboard(i18n, posts[:10]),
-        parse_mode="HTML"
-    )
+    text, markup = await list_screen(session, user, t, callback_data.page)
+    await show(callback, text, markup)
 
 
-async def view_post_handler(callback: CallbackQuery, session, user, i18n, **_):
-    """Просмотр отдельного поста"""
-    await callback.answer()
-    post_id = int(callback.data.split(":")[-1])
-    
-    post = await get_post_by_id(session, post_id)
-    if not post:
-        await callback.message.answer(i18n.get("post.not_found", "❌ Пост не найден."))
-        return
-
-    # Проверяем принадлежность поста пользователю
-    workflow_result = await session.execute(
-        select(UserWorkflow).where(UserWorkflow.id == post.user_workflow_id)
-    )
-    workflow = workflow_result.scalar_one_or_none()
-    
-    if not workflow or workflow.user_id != user.id:
-        await callback.message.answer(i18n.get("post.access_denied", "❌ Доступ запрещен."))
-        return
-
-    # Форматируем статус
-    status_text = i18n.get(f"post.status.{post.status}", post.status)
-    status_text = status_text.upper()
-
-    # Форматируем время
-    from datetime import datetime
-    scheduled_time = post.scheduled_time.strftime("%d.%m.%Y %H:%M") if post.scheduled_time else i18n.get("post.time.not_set", "Не указано")
-    published_time = post.published_time.strftime("%d.%m.%Y %H:%M") if post.published_time else i18n.get("post.time.not_published", "—")
-
-    # Форматируем модерацию
-    moderation_text = i18n.get("post.moderation.yes", "✅ Да") if post.moderated else i18n.get("post.moderation.no", "❌ Нет")
-
-    # Тип поста (ручной/автоматический)
-    post_type = i18n.get("post.type.manual", "🖐 Ручной") if post.is_manual else i18n.get("post.type.auto", "🤖 Автоматический")
-
-    # Язык
-    lang_code = (user.language or 'ru').upper()
-    flag = {
-        "RU": "🇷🇺",
-        "EN": "🇬🇧",
-        "UA": "🇺🇦",
-        "ES": "🇪🇸",
-        "DE": "🇩🇪",
-        "FR": "🇫🇷"
-    }.get(lang_code, "🏳️")
-    lang_text = f"{flag} {lang_code}"
-
-    text = (
-        f"📝 <b>{post.topic}</b>\n\n"
-        f"<b>{i18n.get('post.field.status', '📊 Статус')}:</b> {status_text}\n"
-        f"<b>{i18n.get('post.field.type', '🔄 Тип')}:</b> {post_type}\n"
-        f"<b>{i18n.get('post.field.scheduled_time', '📅 Запланировано')}:</b> {scheduled_time}\n"
-        f"<b>{i18n.get('post.field.published_time', '✅ Опубликовано')}:</b> {published_time}\n"
-        f"<b>{i18n.get('post.field.moderation', '🔧 Модерация')}:</b> {moderation_text}\n"
-        f"<b>{i18n.get('workflow.field.language', '🌐 Язык')}:</b> {lang_text}\n\n"
-        f"<b>{i18n.get('post.field.content', '📄 Контент')}:</b>\n{post.content[:500]}"
-    )
-    
-    if len(post.content) > 500:
-        text += "..."
-
-    await callback.message.edit_text(
-        text,
-        reply_markup=get_post_actions_keyboard(post.id, i18n, post.status),
-        parse_mode="HTML"
-    )
+async def _load(
+    callback: CallbackQuery, session: AsyncSession, user: User, t: Translator, post_id: int
+) -> Post | None:
+    try:
+        return await posts.get_post(session, user.id, post_id)
+    except posts.PostNotFoundError:
+        await callback.answer(t("posts.not_found"), show_alert=True)
+        return None
 
 
-async def delete_post_handler(callback: CallbackQuery, session, i18n, user, **_):
-    """Удаление поста"""
-    await callback.answer()
-    post_id = int(callback.data.split(":")[-1])
-    
-    post = await get_post_by_id(session, post_id)
-    if not post:
-        await callback.message.answer(i18n.get("post.not_found", "❌ Пост не найден."))
-        return
+async def _refresh(
+    callback: CallbackQuery,
+    session: AsyncSession,
+    user: User,
+    t: Translator,
+    settings: Settings,
+    post: Post,
+    page: int = 0,
+) -> None:
+    text, markup = await card_screen(session, user, t, settings, post, page)
+    await show(callback, text, markup)
 
-    # Проверяем принадлежность поста пользователю
-    workflow_result = await session.execute(
-        select(UserWorkflow).where(UserWorkflow.id == post.user_workflow_id)
-    )
-    workflow = workflow_result.scalar_one_or_none()
-    
-    if not workflow or workflow.user_id != user.id:
-        await callback.message.answer(i18n.get("post.access_denied", "❌ Доступ запрещен."))
-        return
 
-    # Удаляем пост
-    success = await crud_delete_post(session, post_id)
-    if success:
-        await callback.message.edit_text(i18n.get("post.deleted", "✅ Пост удален."))
+async def _state_error(callback: CallbackQuery, t: Translator, exc: posts.PostError) -> None:
+    if isinstance(exc, posts.InvalidStateError):
+        status = t(f"post.status.{exc.status.value}")
+        await callback.answer(t("posts.invalid_state", status=status), show_alert=True)
+    elif isinstance(exc, posts.PostNotFoundError):
+        await callback.answer(t("posts.not_found"), show_alert=True)
     else:
-        await callback.message.answer(i18n.get("post.delete_error", "❌ Ошибка удаления поста."))
+        await callback.answer(t(f"posts.error.{exc.code}"), show_alert=True)
 
 
-async def publish_post_handler(callback: CallbackQuery, session, i18n, user, **_):
-    """Публикация поста"""
+@router.callback_query(PostCb.filter(F.action == "view"))
+async def view_post(
+    callback: CallbackQuery,
+    callback_data: PostCb,
+    session: AsyncSession,
+    user: User,
+    t: Translator,
+    settings: Settings,
+) -> None:
+    post = await _load(callback, session, user, t, callback_data.id)
+    if post is None:
+        return
     await callback.answer()
-    post_id = int(callback.data.split(":")[-1])
-    
-    post = await get_post_by_id(session, post_id)
-    if not post:
-        await callback.message.answer(i18n.get("post.not_found", "❌ Пост не найден."))
+    await _refresh(callback, session, user, t, settings, post, callback_data.page)
+
+
+@router.callback_query(PostCb.filter(F.action == "schedule"))
+async def schedule_menu(
+    callback: CallbackQuery,
+    callback_data: PostCb,
+    session: AsyncSession,
+    user: User,
+    t: Translator,
+    settings: Settings,
+) -> None:
+    post = await _load(callback, session, user, t, callback_data.id)
+    if post is None:
         return
-
-    # Проверяем принадлежность поста пользователю
-    workflow_result = await session.execute(
-        select(UserWorkflow).where(UserWorkflow.id == post.user_workflow_id)
-    )
-    workflow = workflow_result.scalar_one_or_none()
-    
-    if not workflow or workflow.user_id != user.id:
-        await callback.message.answer(i18n.get("post.access_denied", "❌ Доступ запрещен."))
-        return
-
-    # Используем сервис публикации
-    publishing_service = PublishingService(callback.bot)
-    
-    # Планируем пост к публикации
-    scheduled = await publishing_service.schedule_post_for_publishing(session, post_id)
-    
-    if scheduled:
-        # Сразу пытаемся опубликовать
-        published = await publishing_service.publish_post(session, post_id)
-        
-        if published:
-            await callback.message.edit_text(
-                i18n.get("post.published_successfully", "✅ Пост успешно опубликован!"),
-                reply_markup=get_post_actions_keyboard(post_id, i18n, "published")
-            )
-        else:
-            await callback.message.edit_text(
-                i18n.get("post.scheduled", "✅ Пост запланирован к публикации."),
-                reply_markup=get_post_actions_keyboard(post_id, i18n, "scheduled")
-            )
-    else:
-        await callback.message.answer(i18n.get("post.publish_error", "❌ Ошибка планирования поста."))
-
-
-async def edit_post_handler(callback: CallbackQuery, session, i18n, user, **_):
-    """Редактирование поста (только невыложенных)"""
     await callback.answer()
-    post_id = int(callback.data.split(":")[-1])
-    
-    post = await get_post_by_id(session, post_id)
-    if not post:
-        await callback.message.answer(i18n.get("post.not_found", "❌ Пост не найден."))
-        return
+    tz = user_tz(user, settings)
+    await show(callback, t("schedule.prompt", tz=tz.key), schedule_presets(t, post.id))
 
-    # Проверяем принадлежность поста пользователю
-    workflow_result = await session.execute(
-        select(UserWorkflow).where(UserWorkflow.id == post.user_workflow_id)
+
+def preset_time(preset: str, now: datetime, user: User, settings: Settings) -> datetime | None:
+    tz = user_tz(user, settings)
+    if preset == "now":
+        return now
+    if preset == "1h":
+        return now + timedelta(hours=1)
+    if preset == "3h":
+        return now + timedelta(hours=3)
+    if preset == "tomorrow":
+        local_tomorrow = now.astimezone(tz).date() + timedelta(days=1)
+        return datetime.combine(local_tomorrow, time(9, 0), tzinfo=tz)
+    return None
+
+
+@router.callback_query(ScheduleCb.filter())
+async def schedule_preset(
+    callback: CallbackQuery,
+    callback_data: ScheduleCb,
+    state: FSMContext,
+    session: AsyncSession,
+    user: User,
+    t: Translator,
+    settings: Settings,
+    clock,
+) -> None:
+    if callback_data.preset == "custom":
+        if await _load(callback, session, user, t, callback_data.id) is None:
+            return
+        await callback.answer()
+        await state.set_state(EditPostStates.schedule_time)
+        await state.update_data(post_id=callback_data.id)
+        tz = user_tz(user, settings)
+        await reply(callback, t("schedule.custom_prompt", tz=tz.key), cancel_only(t))
+        return
+    now = clock()
+    when = preset_time(callback_data.preset, now, user, settings)
+    if when is None:
+        await callback.answer()
+        return
+    try:
+        post = await posts.schedule_post(session, user.id, callback_data.id, when=when, now=now)
+    except posts.PostError as exc:
+        await _state_error(callback, t, exc)
+        return
+    tz = user_tz(user, settings)
+    await callback.answer(
+        t("schedule.done", when=format_local(post.next_attempt_at, tz), tz=tz.key)
     )
-    workflow = workflow_result.scalar_one_or_none()
-    
-    if not workflow or workflow.user_id != user.id:
-        await callback.message.answer(i18n.get("post.access_denied", "❌ Доступ запрещен."))
-        return
+    await _refresh(callback, session, user, t, settings, post)
 
-    # Проверяем что пост можно редактировать
-    if post.status == "published":
-        await callback.message.answer(i18n.get("post.edit.published_error", "❌ Опубликованные посты нельзя редактировать."))
-        return
 
-    # Переходим к редактированию
-    from aiogram.fsm.context import FSMContext
-    from .edit import EditPostStates
-    
-    await callback.message.delete()
-    
-    text = (
-        f"✏️ <b>{i18n.get('post.edit.title', 'Редактирование поста')}</b>\n\n"
-        f"🎯 <b>{i18n.get('post.add.topic_label', 'Тема')}:</b> {post.topic}\n"
-        f"📄 <b>{i18n.get('post.add.content_label', 'Контент')}:</b> {post.content[:100]}...\n\n"
-        f"{i18n.get('post.edit.choose_field', 'Выберите что хотите изменить:')}"
+@router.callback_query(PostCb.filter(F.action.in_({"unschedule", "draft"})))
+async def back_to_draft(
+    callback: CallbackQuery,
+    callback_data: PostCb,
+    session: AsyncSession,
+    user: User,
+    t: Translator,
+    settings: Settings,
+) -> None:
+    action = posts.unschedule_post if callback_data.action == "unschedule" else posts.to_draft
+    try:
+        post = await action(session, user.id, callback_data.id)
+    except posts.PostError as exc:
+        await _state_error(callback, t, exc)
+        return
+    await callback.answer(t("posts.moved_to_draft"))
+    await _refresh(callback, session, user, t, settings, post, callback_data.page)
+
+
+@router.callback_query(ResolveCb.filter(F.action.in_({"published", "retry", "draft"})))
+async def resolve(
+    callback: CallbackQuery,
+    callback_data: ResolveCb,
+    session: AsyncSession,
+    user: User,
+    t: Translator,
+    settings: Settings,
+    clock,
+) -> None:
+    try:
+        post = await posts.resolve_unknown(
+            session, user.id, callback_data.id, callback_data.action, now=clock()
+        )
+    except posts.PostError as exc:
+        await _state_error(callback, t, exc)
+        return
+    await callback.answer(t(f"posts.resolved.{callback_data.action}"))
+    await _refresh(callback, session, user, t, settings, post)
+
+
+@router.callback_query(PostCb.filter(F.action == "delete"))
+async def ask_delete(
+    callback: CallbackQuery, callback_data: PostCb, session: AsyncSession, user: User, t: Translator
+) -> None:
+    post = await _load(callback, session, user, t, callback_data.id)
+    if post is None:
+        return
+    await callback.answer()
+    key = (
+        "posts.delete_confirm_published"
+        if post.status.value == "published"
+        else "posts.delete_confirm"
     )
-    
-    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text=i18n.get("post.edit.topic", "✏️ Тему"),
-                callback_data=f"post:edit:topic:{post_id}"
-            ),
-            InlineKeyboardButton(
-                text=i18n.get("post.edit.content", "📝 Контент"),
-                callback_data=f"post:edit:content:{post_id}"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text=i18n.get("post.edit.schedule", "⏰ Время публикации"),
-                callback_data=f"post:edit:schedule:{post_id}"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text=i18n.get("common.back", "⬅️ Назад"),
-                callback_data=f"post:view:{post_id}"
-            )
-        ]
-    ])
-    
-    await callback.message.answer(text, reply_markup=keyboard, parse_mode="HTML")
+    await show(callback, t(key, id=post.id), confirm_delete(t, post.id, callback_data.page))
 
 
-def register_posts_handler(router: Router):
-    """Регистрация всех обработчиков постов"""
-    router.message.register(posts_handler, Command("posts"))
-    router.message.register(posts_handler, F.text.lower().contains("posts"))
-    router.message.register(posts_handler, F.text.lower().contains("пост"))
-    
-    router.callback_query.register(posts_back_handler, F.data == "posts:back")
-    router.callback_query.register(view_post_handler, F.data.startswith("post:view:"))
-    router.callback_query.register(delete_post_handler, F.data.startswith("post:delete:"))
-    router.callback_query.register(publish_post_handler, F.data.startswith("post:publish:"))
-    router.callback_query.register(edit_post_handler, F.data.startswith("post:edit:")) 
+@router.callback_query(PostCb.filter(F.action == "delete_yes"))
+async def do_delete(
+    callback: CallbackQuery, callback_data: PostCb, session: AsyncSession, user: User, t: Translator
+) -> None:
+    try:
+        await posts.delete_post(session, user.id, callback_data.id)
+    except posts.PostError as exc:
+        await _state_error(callback, t, exc)
+        return
+    await callback.answer(t("posts.deleted"))
+    text, markup = await list_screen(session, user, t, callback_data.page)
+    await show(callback, text, markup)

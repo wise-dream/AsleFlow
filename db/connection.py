@@ -1,42 +1,30 @@
-from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
-from bot import config
-import logging
+"""Engine and session factory. Nothing connects at import time."""
 
-logger = logging.getLogger(__name__)
+from __future__ import annotations
 
-# Асинхронный движок и сессии SQLAlchemy с улучшенными настройками
-engine = create_async_engine(
-    config.DATABASE_URL, 
-    echo=False, 
-    future=True,
-    pool_pre_ping=True,  # Проверка соединения перед использованием
-    pool_recycle=3600,   # Пересоздание соединений каждый час
-    pool_timeout=30,     # Таймаут получения соединения
-    max_overflow=10,     # Максимальное количество дополнительных соединений
-    pool_size=5          # Размер пула соединений
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
 )
 
-AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
-# Асинхронное подключение к Redis
-import redis.asyncio as aioredis
-
-async def get_redis():
-    return aioredis.Redis(
-        host=config.REDIS_HOST,
-        port=config.REDIS_PORT,
-        password=config.REDIS_PASSWORD,
-        decode_responses=True
+def create_engine(database_url: str, *, pool_size: int = 5) -> AsyncEngine:
+    return create_async_engine(
+        database_url,
+        pool_pre_ping=True,
+        pool_size=pool_size,
+        max_overflow=5,
+        pool_recycle=1800,
     )
 
-async def test_db_connection():
-    """Тестирует подключение к базе данных"""
-    try:
-        async with AsyncSessionLocal() as session:
-            from sqlalchemy import text
-            result = await session.execute(text('SELECT 1'))
-            logger.info("✅ Подключение к базе данных успешно")
-            return True
-    except Exception as e:
-        logger.error(f"❌ Ошибка подключения к базе данных: {e}")
-        return False
+
+def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+    return async_sessionmaker(engine, expire_on_commit=False)
+
+
+async def ping(engine: AsyncEngine) -> None:
+    async with engine.connect() as conn:
+        await conn.execute(text("SELECT 1"))

@@ -1,356 +1,382 @@
-import asyncio
-from datetime import datetime, timezone
-from typing import Optional
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.future import select
+"""Scheduled publishing with explicit delivery outcomes.
+
+One cycle:
+
+1. Expire stale claims. A post left in `publishing` longer than the lease
+   (the process died mid-send) becomes `unknown`: the message may be in the
+   channel, so it is never re-sent automatically.
+2. Claim one due post. `SELECT ... FOR UPDATE SKIP LOCKED` moves it to
+   `publishing` with a fresh claim token and writes an attempt row, in one
+   committed transaction *before* the request goes out. Concurrent publishers
+   (another task, a second replica) never claim the same post.
+3. Send it.
+4. Finalize, fenced by the claim token. If the claim expired meanwhile and
+   the post was moved on, the late result is recorded on the attempt row but
+   does not overwrite the post (except that a late *success* resolves
+   `unknown`). Steps 2-4 repeat up to the batch size. Each step uses its own
+   short transaction; no session spans a network call.
+
+Guarantee: a post is sent automatically at most once per scheduling round.
+A duplicate is possible only after a person chooses "publish again" for an
+`unknown` post. Exactly-once delivery is not claimed: Telegram offers no
+idempotency key and no way for a bot to read its channel's history.
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+
 from aiogram import Bot
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from bot.models.models import Post, UserWorkflow, WorkflowSettings, SocialAccount
-from bot.services.crud.post import update_post
+from bot.models import AttemptOutcome, Post, PostStatus, PublicationAttempt, SocialAccount, User
+from bot.services.publishing.delivery import DeliveryResult, classify_exception, validate_text
+
+logger = logging.getLogger(__name__)
+
+CLAIM_EXPIRED_CODE = "claim_expired"
 
 
-class PublishingService:
-    """Сервис для публикации постов в социальные сети"""
+def utcnow() -> datetime:
+    return datetime.now(UTC)
 
-    def __init__(self, bot: Bot):
-        self.bot = bot
 
-    async def publish_post(self, session: AsyncSession, post_id: int) -> bool:
-        """
-        Публикует пост в соответствующий канал
+@dataclass(frozen=True, slots=True)
+class PublisherConfig:
+    batch_size: int = 10
+    max_attempts: int = 5
+    claim_lease: timedelta = timedelta(minutes=5)
+    retry_base: timedelta = timedelta(seconds=30)
+    retry_max: timedelta = timedelta(hours=1)
+    request_timeout: int = 30
 
-        Args:
-            session: Сессия базы данных
-            post_id: ID поста для публикации
 
-        Returns:
-            bool: True если публикация успешна, False иначе
-        """
-        try:
-            # Получаем пост с всеми связанными данными
-            post_data = await self._get_post_with_details(session, post_id)
-            if not post_data:
-                return False
+@dataclass(frozen=True, slots=True)
+class Claim:
+    post_id: int
+    attempt_id: int
+    attempt_no: int
+    token: uuid.UUID
+    chat_id: int
+    content: str
 
-            post, workflow, settings, social_account = post_data
 
-            # Проверяем что пост готов к публикации
-            if post.status not in ["pending", "scheduled"]:
-                return False
+@dataclass(frozen=True, slots=True)
+class PostUpdate:
+    """What happened to a post; handed to the notifier."""
 
-            # Публикуем в зависимости от платформы
-            success = False
-            if social_account.platform == "telegram":
-                success = await self._publish_to_telegram(post, social_account)
-            else:
-                # Здесь можно добавить поддержку других платформ
-                print(f"Platform {social_account.platform} not supported yet")
-                return False
+    post_id: int
+    status: PostStatus
+    owner_telegram_id: int
+    owner_language: str | None
+    topic: str
+    channel_title: str
+    error: str | None = None
 
-            if success:
-                # Обновляем статус поста
-                await update_post(
-                    session,
-                    post_id,
-                    status="published",
-                    published_time=datetime.now(timezone.utc)
+
+@dataclass(slots=True)
+class CycleReport:
+    expired: list[int] = field(default_factory=list)
+    claimed: int = 0
+    published: int = 0
+    failed: int = 0
+    retried: int = 0
+    unknown: int = 0
+    fenced: int = 0
+
+    def count(self, status: PostStatus) -> None:
+        if status is PostStatus.PUBLISHED:
+            self.published += 1
+        elif status is PostStatus.FAILED:
+            self.failed += 1
+        elif status is PostStatus.SCHEDULED:
+            self.retried += 1
+        elif status is PostStatus.UNKNOWN:
+            self.unknown += 1
+
+
+Notifier = Callable[[PostUpdate], Awaitable[None]]
+
+
+class Publisher:
+    def __init__(
+        self,
+        bot: Bot,
+        sessions: async_sessionmaker[AsyncSession],
+        config: PublisherConfig,
+        *,
+        clock: Callable[[], datetime] = utcnow,
+        notifier: Notifier | None = None,
+    ) -> None:
+        self._bot = bot
+        self._sessions = sessions
+        self._config = config
+        self._clock = clock
+        self._notifier = notifier
+
+    async def run_cycle(self) -> CycleReport:
+        report = CycleReport()
+        now = self._clock()
+        expired = await self.expire_stale_claims(now)
+        report.expired = [u.post_id for u in expired]
+        for upd in expired:
+            await self._notify(upd)
+
+        # Claim one post at a time, right before sending it. Claiming a whole
+        # batch up front would let the last posts in the batch outlive their
+        # lease while still waiting their turn.
+        for _ in range(self._config.batch_size):
+            claims = await self.claim_due(self._clock(), limit=1)
+            if not claims:
+                break
+            claim = claims[0]
+            report.claimed += 1
+            result = await self._deliver(claim)
+            upd = await self._finalize(claim, result)
+            if upd is None:
+                report.fenced += 1
+                continue
+            report.count(upd.status)
+            if upd.status is not PostStatus.SCHEDULED:  # retries are not worth a message
+                await self._notify(upd)
+        if report.claimed or report.expired:
+            logger.info(
+                "publish cycle: claimed=%d published=%d retry=%d failed=%d unknown=%d "
+                "expired=%d fenced=%d",
+                report.claimed,
+                report.published,
+                report.retried,
+                report.failed,
+                report.unknown,
+                len(report.expired),
+                report.fenced,
+            )
+        return report
+
+    # -- step 1 -------------------------------------------------------------
+    async def expire_stale_claims(self, now: datetime) -> list[PostUpdate]:
+        deadline = now - self._config.claim_lease
+        message = "The publisher stopped before Telegram's answer was recorded."
+        async with self._sessions() as session, session.begin():
+            rows = (
+                await session.execute(
+                    select(Post, SocialAccount, User)
+                    .join(SocialAccount, Post.social_account_id == SocialAccount.id)
+                    .join(User, SocialAccount.user_id == User.id)
+                    .where(Post.status == PostStatus.PUBLISHING, Post.claimed_at < deadline)
+                    .with_for_update(of=Post, skip_locked=True)
                 )
-                return True
-            else:
-                # Помечаем как неудачный
-                await update_post(session, post_id, status="failed")
-                return False
-                
-        except Exception as e:
-            print(f"Error publishing post {post_id}: {e}")
-            try:
-                await update_post(session, post_id, status="failed")
-            except:
-                pass
-            return False
-    
-    async def _get_post_with_details(self, session: AsyncSession, post_id: int):
-        """Получает пост со всеми связанными данными.
-        Поддерживает два варианта:
-        1) Пост привязан к workflow (через WorkflowSettings → SocialAccount)
-        2) Пост имеет прямую ссылку на SocialAccount (manual без workflow)
-        """
-        # Попытка №1: полный путь через workflow/settings
-        try:
-            query = (
-                select(Post, UserWorkflow, WorkflowSettings, SocialAccount)
-                .join(UserWorkflow, Post.user_workflow_id == UserWorkflow.id)
-                .join(WorkflowSettings, WorkflowSettings.user_workflow_id == UserWorkflow.id)
-                .join(SocialAccount, WorkflowSettings.social_account_id == SocialAccount.id)
-                .where(Post.id == post_id)
-            )
-            result = await session.execute(query)
-            row = result.first()
-            if row:
-                return row.Post, row.UserWorkflow, row.WorkflowSettings, row.SocialAccount
-        except Exception:
-            pass
+            ).all()
+            updates = []
+            for post, account, user in rows:
+                await session.execute(
+                    update(PublicationAttempt)
+                    .where(
+                        PublicationAttempt.post_id == post.id,
+                        PublicationAttempt.claim_token == post.claim_token,
+                        PublicationAttempt.finished_at.is_(None),
+                    )
+                    .values(
+                        finished_at=now,
+                        outcome=AttemptOutcome.UNKNOWN,
+                        error_code=CLAIM_EXPIRED_CODE,
+                        error_message=message,
+                    )
+                )
+                post.status = PostStatus.UNKNOWN
+                post.claim_token = None
+                post.claimed_at = None
+                post.last_error = message
+                updates.append(_post_update(post, account, user, message))
+                logger.warning("post %s: claim expired, status -> unknown", post.id)
+        return updates
 
-        # Попытка №2: без workflow, напрямую через Post.social_account_id
-        try:
-            query2 = (
-                select(Post, SocialAccount)
-                .join(SocialAccount, Post.social_account_id == SocialAccount.id)
-                .where(Post.id == post_id)
-            )
-            result2 = await session.execute(query2)
-            row2 = result2.first()
-            if row2:
-                # Совместимость с основным форматом: вернем workflow/settings как None
-                return row2.Post, None, None, row2.SocialAccount
-        except Exception:
-            pass
+    # -- step 2 -------------------------------------------------------------
+    async def claim_due(self, now: datetime, *, limit: int = 1) -> list[Claim]:
+        async with self._sessions() as session, session.begin():
+            rows = (
+                await session.execute(
+                    select(Post, SocialAccount.chat_id)
+                    .join(SocialAccount, Post.social_account_id == SocialAccount.id)
+                    .where(Post.status == PostStatus.SCHEDULED, Post.next_attempt_at <= now)
+                    .order_by(Post.next_attempt_at, Post.id)
+                    .limit(limit)
+                    .with_for_update(of=Post, skip_locked=True)
+                )
+            ).all()
+            pending: list[tuple[Post, int, PublicationAttempt]] = []
+            for post, chat_id in rows:
+                token = uuid.uuid4()
+                post.status = PostStatus.PUBLISHING
+                post.claim_token = token
+                post.claimed_at = now
+                post.attempts += 1
+                attempt = PublicationAttempt(
+                    post_id=post.id, attempt_no=post.attempts, claim_token=token, started_at=now
+                )
+                session.add(attempt)
+                pending.append((post, chat_id, attempt))
+            await session.flush()
+            return [
+                Claim(
+                    post_id=post.id,
+                    attempt_id=attempt.id,
+                    attempt_no=attempt.attempt_no,
+                    token=attempt.claim_token,
+                    chat_id=chat_id,
+                    content=post.content,
+                )
+                for post, chat_id, attempt in pending
+            ]
 
-        return None
-    
-    async def _publish_to_telegram(self, post: Post, social_account: SocialAccount) -> bool:
-        """Публикует пост в Telegram канал"""
-        try:
-            chat_id = social_account.telegram_chat_id
-            if not chat_id:
-                print(f"No telegram_chat_id for social account {social_account.id}")
-                return False
-            
-            # Формируем текст поста
-            message_text = f"📝 <b>{post.topic}</b>\n\n{post.content}"
-            
-            # Отправляем сообщение
-            await self.bot.send_message(
-                chat_id=chat_id,
-                text=message_text,
-                parse_mode="HTML"
+    # -- step 3 -------------------------------------------------------------
+    async def _deliver(self, claim: Claim) -> DeliveryResult:
+        if problem := validate_text(claim.content):
+            return DeliveryResult(
+                AttemptOutcome.REJECTED,
+                error_code=problem,
+                error_message="Text is empty or longer than Telegram allows; nothing was sent.",
             )
-            
-            print(f"Successfully published post {post.id} to Telegram channel {chat_id}")
-            return True
-            
-        except Exception as e:
-            print(f"Error publishing to Telegram: {e}")
-            return False
-    
-    async def schedule_post_for_publishing(self, session: AsyncSession, post_id: int) -> bool:
-        """
-        Планирует пост к публикации (изменяет статус на scheduled)
-        
-        Args:
-            session: Сессия базы данных  
-            post_id: ID поста
-            
-        Returns:
-            bool: True если успешно запланирован
-        """
         try:
-            updated_post = await update_post(
-                session,
-                post_id,
-                status="scheduled",
-                moderated=True
+            message = await self._bot.send_message(
+                chat_id=claim.chat_id,
+                text=claim.content,
+                parse_mode=None,  # publish the text exactly as written
+                request_timeout=self._config.request_timeout,
             )
-            return updated_post is not None
-        except Exception as e:
-            print(f"Error scheduling post {post_id}: {e}")
-            return False
-    
-    async def get_pending_posts(self, session: AsyncSession) -> list[Post]:
-        """Получает все посты готовые к публикации"""
-        query = (
-            select(Post)
-            .where(
-                Post.status == "scheduled",
-                Post.scheduled_time <= datetime.now(timezone.utc)
+        except Exception as exc:
+            result = classify_exception(exc)
+            logger.warning(
+                "post %s attempt %s: %s (%s)",
+                claim.post_id,
+                claim.attempt_no,
+                result.outcome.value,
+                result.error_code,
             )
-            .order_by(Post.scheduled_time)
-        )
-        
-        result = await session.execute(query)
-        return list(result.scalars().all())
-    
-    async def run_publishing_cycle(self, session: AsyncSession):
-        """
-        Запускает цикл публикации - публикует все готовые посты
-        Эта функция может вызываться периодически (например, каждые 5 минут)
-        """
-        pending_posts = await self.get_pending_posts(session)
-        
-        # Публикуем параллельно с ограничением степени параллелизма
-        semaphore = asyncio.Semaphore(5)
-
-        async def _worker(p):
-            async with semaphore:
-                success = await self.publish_post(session, p.id)
-                if success:
-                    print(f"Published post {p.id}: {p.topic}")
-                else:
-                    print(f"Failed to publish post {p.id}: {p.topic}")
-                await asyncio.sleep(0.5)
-
-        await asyncio.gather(*[ _worker(p) for p in pending_posts ])
-
-    async def get_posts_for_n8n(self, session: AsyncSession, limit: int = 10) -> list[dict]:
-        """
-        Получает посты готовые к публикации для n8n
-        
-        Args:
-            session: Сессия базы данных
-            limit: Максимальное количество постов
-            
-        Returns:
-            list[dict]: Список постов с полной информацией для публикации
-        """
-        try:
-            # Получаем посты готовые к публикации
-            posts = await self.get_pending_posts(session)
-            
-            result = []
-            for post in posts[:limit]:
-                # Получаем связанные данные
-                post_data = await self._get_post_with_details(session, post.id)
-                if not post_data:
-                    continue
-                    
-                post_obj, workflow, settings, social_account = post_data
-                
-                # Формируем данные для n8n
-                post_info = {
-                    "post_id": post_obj.id,
-                    "topic": post_obj.topic,
-                    "content": post_obj.content,
-                    "media_type": post_obj.media_type,
-                    "media_url": post_obj.media_url,
-                    "scheduled_time": post_obj.scheduled_time.isoformat() if post_obj.scheduled_time else None,
-                    "platform": social_account.platform,
-                    "channel_id": social_account.channel_id,
-                    "channel_name": social_account.channel_name,
-                    "telegram_chat_id": social_account.telegram_chat_id,
-                    "access_token": social_account.access_token,
-                    "user_id": workflow.user_id,
-                    "workflow_id": workflow.id,
-                    "workflow_name": workflow.name
-                }
-                
-                result.append(post_info)
-            
             return result
-            
-        except Exception as e:
-            print(f"Error getting posts for n8n: {e}")
-            return []
-    
-    async def mark_post_as_published(self, session: AsyncSession, post_id: int, external_id: str = None) -> bool:
-        """
-        Помечает пост как опубликованный (вызывается n8n после успешной публикации)
-        
-        Args:
-            session: Сессия базы данных
-            post_id: ID поста
-            external_id: Внешний ID поста (например, ID в Telegram)
-            
-        Returns:
-            bool: True если успешно обновлен
-        """
+        return DeliveryResult.sent(message.message_id)
+
+    # -- step 4 -------------------------------------------------------------
+    async def _finalize(self, claim: Claim, result: DeliveryResult) -> PostUpdate | None:
+        now = self._clock()
+        async with self._sessions() as session, session.begin():
+            attempt = await session.get(PublicationAttempt, claim.attempt_id, with_for_update=True)
+            row = (
+                await session.execute(
+                    select(Post, SocialAccount, User)
+                    .join(SocialAccount, Post.social_account_id == SocialAccount.id)
+                    .join(User, SocialAccount.user_id == User.id)
+                    .where(Post.id == claim.post_id)
+                    .with_for_update(of=Post)
+                )
+            ).one_or_none()
+            if attempt is not None:
+                attempt.finished_at = now
+                attempt.outcome = result.outcome
+                attempt.error_code = result.error_code
+                attempt.error_message = result.error_message
+                attempt.telegram_message_id = result.message_id
+            if row is None:
+                logger.warning("post %s was deleted while being published", claim.post_id)
+                return None
+            post, account, user = row
+
+            if post.status is not PostStatus.PUBLISHING or post.claim_token != claim.token:
+                return self._late_result(post, account, user, claim, result, now)
+
+            post.claim_token = None
+            post.claimed_at = None
+            outcome = result.outcome
+            if outcome is AttemptOutcome.SENT:
+                post.status = PostStatus.PUBLISHED
+                post.published_at = now
+                post.telegram_message_id = result.message_id
+                post.last_error = None
+                if not account.is_valid:
+                    account.is_valid = True
+                    account.last_error = None
+            elif outcome is AttemptOutcome.REJECTED:
+                post.status = PostStatus.FAILED
+                post.last_error = result.error_message
+                if result.channel_lost:
+                    account.is_valid = False
+                    account.last_error = result.error_message
+            elif outcome is AttemptOutcome.RETRY:
+                if post.attempts >= self._config.max_attempts:
+                    post.status = PostStatus.FAILED
+                    post.last_error = (
+                        f"Gave up after {post.attempts} attempts; last error: "
+                        f"{result.error_message}"
+                    )
+                else:
+                    post.status = PostStatus.SCHEDULED
+                    post.next_attempt_at = now + self._backoff(post.attempts, result.retry_after)
+                    post.last_error = result.error_message
+            else:
+                post.status = PostStatus.UNKNOWN
+                post.last_error = result.error_message
+            return _post_update(post, account, user, post.last_error)
+
+    def _late_result(
+        self,
+        post: Post,
+        account: SocialAccount,
+        user: User,
+        claim: Claim,
+        result: DeliveryResult,
+        now: datetime,
+    ) -> PostUpdate | None:
+        """Our claim expired before we got here. Only a success can still be used,
+        and only if nobody has started another attempt since ours."""
+        if (
+            result.outcome is AttemptOutcome.SENT
+            and post.status is PostStatus.UNKNOWN
+            and post.claim_token is None
+            and post.attempts == claim.attempt_no
+        ):
+            post.status = PostStatus.PUBLISHED
+            post.published_at = now
+            post.telegram_message_id = result.message_id
+            post.last_error = None
+            logger.info("post %s: late success resolved an unknown result", post.id)
+            return _post_update(post, account, user, None)
+        logger.warning(
+            "post %s: result %s arrived after the claim was replaced; post left as %s",
+            post.id,
+            result.outcome.value,
+            post.status.value,
+        )
+        return None
+
+    def _backoff(self, attempts: int, retry_after: float | None) -> timedelta:
+        exponential = self._config.retry_base * (2 ** max(attempts - 1, 0))
+        delay = min(exponential, self._config.retry_max)
+        if retry_after is not None:
+            # Telegram's flood-control wait is a minimum, not a suggestion.
+            delay = max(delay, timedelta(seconds=retry_after + 1))
+        return delay
+
+    async def _notify(self, upd: PostUpdate) -> None:
+        if self._notifier is None:
+            return
         try:
-            # Обновляем статус поста
-            success = await update_post(
-                session,
-                post_id,
-                status="published",
-                published_time=datetime.now(timezone.utc)
-            )
-            
-            if success and external_id:
-                # Здесь можно сохранить external_id если нужно
-                # await update_post(session, post_id, external_id=external_id)
-                pass
-            
-            return success
-            
-        except Exception as e:
-            print(f"Error marking post as published: {e}")
-            return False
-    
-    async def mark_post_as_failed(self, session: AsyncSession, post_id: int, error_message: str = None) -> bool:
-        """
-        Помечает пост как неудачный (вызывается n8n при ошибке публикации)
-        
-        Args:
-            session: Сессия базы данных
-            post_id: ID поста
-            error_message: Сообщение об ошибке
-            
-        Returns:
-            bool: True если успешно обновлен
-        """
-        try:
-            # Обновляем статус поста
-            success = await update_post(
-                session,
-                post_id,
-                status="failed"
-            )
-            
-            # Здесь можно сохранить error_message в отдельную таблицу если нужно
-            if error_message:
-                print(f"Post {post_id} failed: {error_message}")
-            
-            return success
-            
-        except Exception as e:
-            print(f"Error marking post as failed: {e}")
-            return False
-    
-    async def get_posts_stats_for_n8n(self, session: AsyncSession, user_id: int = None) -> dict:
-        """
-        Получает статистику постов для n8n
-        
-        Args:
-            session: Сессия базы данных
-            user_id: ID пользователя (опционально)
-            
-        Returns:
-            dict: Статистика постов
-        """
-        try:
-            from sqlalchemy import func
-            
-            # Базовый запрос
-            query = select(
-                Post.status,
-                func.count(Post.id).label('count')
-            ).group_by(Post.status)
-            
-            # Фильтр по пользователю если указан
-            if user_id:
-                query = query.join(UserWorkflow).where(UserWorkflow.user_id == user_id)
-            
-            result = await session.execute(query)
-            stats = result.all()
-            
-            # Формируем статистику
-            stats_dict = {
-                'pending': 0,
-                'scheduled': 0,
-                'published': 0,
-                'failed': 0,
-                'total': 0
-            }
-            
-            for status, count in stats:
-                stats_dict[status] = count
-                stats_dict['total'] += count
-            
-            return stats_dict
-            
-        except Exception as e:
-            print(f"Error getting posts stats: {e}")
-            return {
-                'pending': 0,
-                'scheduled': 0,
-                'published': 0,
-                'failed': 0,
-                'total': 0
-            } 
+            await self._notifier(upd)
+        except Exception:  # a notification must never break publishing
+            logger.exception("could not notify about post %s", upd.post_id)
+
+
+def _post_update(post: Post, account: SocialAccount, user: User, error: str | None) -> PostUpdate:
+    return PostUpdate(
+        post_id=post.id,
+        status=post.status,
+        owner_telegram_id=user.telegram_id,
+        owner_language=user.language,
+        topic=post.topic,
+        channel_title=account.title,
+        error=error,
+    )
