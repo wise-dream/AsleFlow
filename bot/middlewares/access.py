@@ -1,4 +1,6 @@
-"""The bot is private: only Telegram users on ALLOWED_USER_IDS may use it.
+"""The bot is private: only Telegram users on ALLOWED_USER_IDS may use it, and
+only in a private chat with the bot. (In a group, an operator's /posts would
+show their posts and channels to everyone in the group.)
 
 The prototype served anyone, which on a deployed instance would have let
 strangers spend the owner's OpenAI budget and post to connected channels.
@@ -11,7 +13,8 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from aiogram import BaseMiddleware
-from aiogram.types import TelegramObject, Update, User
+from aiogram.enums import ChatType
+from aiogram.types import Chat, TelegramObject, Update, User
 
 from bot.i18n import translator_for
 
@@ -31,6 +34,9 @@ class AccessMiddleware(BaseMiddleware):
         sender: User | None = data.get("event_from_user")
         if sender is None or sender.is_bot:
             return None  # channel posts, service updates: nothing to handle
+        chat: Chat | None = data.get("event_chat")
+        if chat is not None and chat.type != ChatType.PRIVATE:
+            return None  # groups and channels: stay silent
         if sender.id in self._allowed:
             return await handler(event, data)
 

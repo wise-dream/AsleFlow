@@ -12,12 +12,23 @@ from bot.models import Post, PostSource, PostStatus, SocialAccount
 from bot.services.publishing import text_length
 from bot.services.schedule import format_local
 
-# Room left for the header of a post card inside one 4096-character message.
+# Room left for the header of a post card inside one 4096-unit message.
 PREVIEW_LIMIT = 3000
 
 
 def preview(text: str, limit: int = PREVIEW_LIMIT) -> str:
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+    """Cut `text` to `limit` UTF-16 code units, the unit Telegram's message
+    limit is counted in (an emoji outside the BMP takes two)."""
+    if text_length(text) <= limit:
+        return text
+    budget, cut = limit - 1, 0
+    for ch in text:
+        width = 2 if ord(ch) > 0xFFFF else 1
+        if budget < width:
+            break
+        budget -= width
+        cut += 1
+    return text[:cut] + "…"
 
 
 def status_label(t: Translator, status: PostStatus) -> str:

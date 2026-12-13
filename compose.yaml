@@ -6,15 +6,13 @@
 
 name: asleflow
 
+x-database-url: &database-url postgresql+asyncpg://${POSTGRES_USER:-asleflow}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-asleflow}
+
 x-app: &app
   build:
     context: .
     target: runtime
   image: asleflow:local
-  env_file: .env
-  environment:
-    DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-asleflow}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-asleflow}
-    REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis:6379/0
   read_only: true
   tmpfs:
     - /tmp
@@ -54,6 +52,9 @@ services:
 
   migrate:
     <<: *app
+    # Only the database URL: the migration needs no bot token or API keys.
+    environment:
+      DATABASE_URL: *database-url
     command: ["alembic", "upgrade", "head"]
     restart: "no"
     depends_on:
@@ -62,7 +63,13 @@ services:
 
   bot:
     <<: *app
+    env_file: .env
+    environment:
+      DATABASE_URL: *database-url
+      REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis:6379/0
     restart: unless-stopped
+    # Shutdown lets a send in flight finish (up to the Telegram request timeout).
+    stop_grace_period: 60s
     depends_on:
       migrate:
         condition: service_completed_successfully

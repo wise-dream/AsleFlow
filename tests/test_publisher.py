@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import uuid
 from datetime import timedelta
 
 import pytest
@@ -12,6 +13,7 @@ from sqlalchemy import select
 
 from bot.models import AttemptOutcome, Post, PostStatus, PublicationAttempt, SocialAccount
 from bot.services.crud import post as posts
+from bot.services.crud.socials import AccountBusyError, delete_account
 from bot.services.publishing import PostUpdate, Publisher, PublisherConfig
 from tests.fake_telegram import Delay, Error, FakeTelegram
 
@@ -330,3 +332,169 @@ async def test_notifier_failure_does_not_break_publishing(fake_tg, sessions, fac
     publisher = Publisher(fake_tg.bot(), sessions, PublisherConfig(), clock=clock, notifier=broken)
     assert (await publisher.run_cycle()).published == 1
     assert (await factory.get(Post, post.id)).status is PostStatus.PUBLISHED
+
+
+async def test_late_success_after_requeue_cancels_the_known_duplicate(
+    fake_tg, sessions, factory, clock
+):
+    """The claim expired, the operator chose "send again", and only then did the
+    first send turn out to have worked: the queued retry would be a duplicate."""
+    user = await factory.user()
+    account = await factory.account(user, chat_id=CHAT)
+    post = await factory.post(account, "x", status=PostStatus.SCHEDULED, due=clock())
+    slow = make_publisher(fake_tg, sessions, clock)
+    [claim] = await slow.claim_due(clock())
+    clock.advance(minutes=10)
+    await make_publisher(fake_tg, sessions, clock).expire_stale_claims(clock())
+    async with sessions() as s, s.begin():
+        await posts.resolve_unknown(s, user.id, post.id, "retry", now=clock())
+
+    await slow._finalize(claim, await slow._deliver(claim))
+    stored = await factory.get(Post, post.id)
+    assert stored.status is PostStatus.PUBLISHED
+
+    await make_publisher(fake_tg, sessions, clock).run_cycle()
+    assert len(fake_tg.sent) == 1
+
+
+async def test_late_success_after_a_newer_attempt_warns_instead_of_resolving(
+    fake_tg, sessions, factory, clock
+):
+    """Requeueing resets `attempts`, so the fence must compare attempt ids: here
+    the newer attempt is also #1, and its own outcome is unknown."""
+    user = await factory.user()
+    account = await factory.account(user, chat_id=CHAT)
+    post = await factory.post(account, "x", status=PostStatus.SCHEDULED, due=clock())
+    first = make_publisher(fake_tg, sessions, clock)
+    [old_claim] = await first.claim_due(clock())
+    clock.advance(minutes=10)
+    second = make_publisher(fake_tg, sessions, clock, timeout=1)
+    await second.expire_stale_claims(clock())
+    async with sessions() as s, s.begin():
+        await posts.resolve_unknown(s, user.id, post.id, "retry", now=clock())
+    fake_tg.script("sendMessage", Delay(3))  # the newer attempt times out: unknown
+    await second.run_cycle()
+    assert (await factory.get(Post, post.id)).status is PostStatus.UNKNOWN
+
+    warning = await first._finalize(old_claim, await first._deliver(old_claim))
+
+    stored = await factory.get(Post, post.id)
+    assert stored.status is PostStatus.UNKNOWN  # still the operator's call
+    assert warning is not None and warning.late_sent
+
+
+async def test_posts_for_an_invalid_channel_fail_without_a_request(
+    fake_tg, sessions, factory, clock
+):
+    user = await factory.user()
+    account = await factory.account(
+        user, chat_id=CHAT, is_valid=False, last_error="The bot was removed from the channel."
+    )
+    post = await factory.post(account, "x", status=PostStatus.SCHEDULED, due=clock())
+    notes: list[PostUpdate] = []
+
+    report = await make_publisher(fake_tg, sessions, clock, notes=notes).run_cycle()
+
+    assert report.claimed == 0 and fake_tg.calls == []
+    stored = await factory.get(Post, post.id)
+    assert stored.status is PostStatus.FAILED
+    assert stored.last_error == "The bot was removed from the channel."
+    assert [n.status for n in notes] == [PostStatus.FAILED]
+
+
+async def test_posts_of_a_removed_operator_are_not_sent(fake_tg, sessions, factory, clock):
+    user = await factory.user(telegram_id=1001)
+    account = await factory.account(user, chat_id=CHAT)
+    post = await factory.post(account, "x", status=PostStatus.SCHEDULED, due=clock())
+    notes: list[PostUpdate] = []
+    publisher = make_publisher(
+        fake_tg, sessions, clock, notes=notes, allowed_owner_ids=frozenset({2002})
+    )
+
+    await publisher.run_cycle()
+
+    assert fake_tg.calls == [] and notes == []  # not even a notification
+    assert (await factory.get(Post, post.id)).status is PostStatus.FAILED
+
+
+async def test_success_does_not_mark_an_invalidated_channel_valid(
+    fake_tg, sessions, factory, clock
+):
+    user = await factory.user()
+    account = await factory.account(user, chat_id=CHAT)
+    await factory.post(account, "x", status=PostStatus.SCHEDULED, due=clock())
+    publisher = make_publisher(fake_tg, sessions, clock)
+    [claim] = await publisher.claim_due(clock())
+    async with sessions() as s, s.begin():  # a rights check fails meanwhile
+        (await s.get(SocialAccount, account.id)).is_valid = False
+
+    await publisher._finalize(claim, await publisher._deliver(claim))
+
+    assert (await factory.get(SocialAccount, account.id)).is_valid is False
+
+
+async def test_cycle_stops_between_posts_and_reports_progress(fake_tg, sessions, factory, clock):
+    user = await factory.user()
+    account = await factory.account(user, chat_id=CHAT)
+    for i in range(3):
+        await factory.post(account, f"post {i}", status=PostStatus.SCHEDULED, due=clock())
+    beats: list[int] = []
+    publisher = make_publisher(fake_tg, sessions, clock)
+
+    report = await publisher.run_cycle(
+        stopping=lambda: len(beats) >= 2, progress=lambda: beats.append(1)
+    )
+
+    assert report.published == 2 and len(fake_tg.sent) == 2
+
+
+async def test_deleting_a_post_waits_for_a_claim_in_progress(fake_tg, sessions, factory, clock):
+    """The publisher's claim transaction holds the row; the delete must wait and
+    then see `publishing`, not delete the row the publisher is about to send."""
+    user = await factory.user()
+    account = await factory.account(user, chat_id=CHAT)
+    post = await factory.post(account, "x", status=PostStatus.SCHEDULED, due=clock())
+
+    async def delete() -> None:
+        async with sessions() as s, s.begin():
+            await posts.delete_post(s, user.id, post.id)
+
+    async with sessions() as claimer, claimer.begin():
+        claimed = await claimer.get(Post, post.id, with_for_update=True)
+        claimed.status, claimed.claim_token, claimed.claimed_at = (
+            PostStatus.PUBLISHING,
+            uuid.uuid4(),
+            clock(),
+        )
+        await claimer.flush()
+        task = asyncio.create_task(delete())
+        await asyncio.sleep(0.3)
+        assert not task.done()  # blocked on the claim's row lock
+    with pytest.raises(posts.InvalidStateError):
+        await task
+    assert (await factory.get(Post, post.id)) is not None
+
+
+async def test_deleting_a_channel_waits_for_a_claim_in_progress(fake_tg, sessions, factory, clock):
+    user = await factory.user()
+    account = await factory.account(user, chat_id=CHAT)
+    post = await factory.post(account, "x", status=PostStatus.SCHEDULED, due=clock())
+
+    async def delete() -> None:
+        async with sessions() as s, s.begin():
+            await delete_account(s, user.id, account.id)
+
+    async with sessions() as claimer, claimer.begin():
+        claimed = await claimer.get(Post, post.id, with_for_update=True)
+        claimed.status, claimed.claim_token, claimed.claimed_at = (
+            PostStatus.PUBLISHING,
+            uuid.uuid4(),
+            clock(),
+        )
+        await claimer.flush()
+        task = asyncio.create_task(delete())
+        await asyncio.sleep(0.3)
+        assert not task.done()
+    with pytest.raises(AccountBusyError):
+        await task
+    assert (await factory.get(SocialAccount, account.id)) is not None

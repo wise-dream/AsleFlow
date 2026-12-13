@@ -14,6 +14,7 @@ from bot.keyboards.menus import cancel_only, language_picker, main_menu, setting
 from bot.models import User
 from bot.services.crud.user import set_timezone
 from bot.services.schedule import is_valid_timezone
+from bot.views import preview
 
 router = Routes("settings")
 
@@ -55,7 +56,7 @@ async def save_timezone(
 ) -> None:
     name = (message.text or "").strip()
     if not is_valid_timezone(name):
-        await message.answer(t("settings.timezone_invalid", value=name))
+        await message.answer(t("settings.timezone_invalid", value=preview(name, 64)))
         return
     await set_timezone(session, user, name)
     await state.clear()

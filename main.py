@@ -44,6 +44,10 @@ async def run() -> None:
     await ensure_schema(engine)
     logger.info("database reachable, schema at the migration head")
     sessions = create_session_factory(engine)
+    # The publisher gets its own small pool, so busy chats (an update holds a
+    # connection while its handler runs) can never starve it of connections
+    # between a send and the write that records the result.
+    publisher_engine = create_engine(settings.database_url, pool_size=2, max_overflow=0)
 
     storage = RedisStorage.from_url(
         settings.redis_url,
@@ -55,7 +59,8 @@ async def run() -> None:
     bot = create_bot(settings)
     ai = create_ai(settings)
     dp = build_dispatcher(settings=settings, sessions=sessions, storage=storage, ai=ai)
-    runner = build_runner(build_publisher(bot, sessions, settings), settings)
+    publisher = build_publisher(bot, create_session_factory(publisher_engine), settings)
+    runner = build_runner(publisher, settings)
 
     async def on_startup() -> None:
         me = await bot.get_me()
@@ -69,7 +74,7 @@ async def run() -> None:
         runner.start()
 
     async def on_shutdown() -> None:
-        await runner.stop()
+        await runner.stop(grace_seconds=settings.telegram_request_timeout_seconds + 15)
 
     dp.startup.register(on_startup)
     dp.shutdown.register(on_shutdown)
@@ -79,6 +84,7 @@ async def run() -> None:
         await bot.session.close()
         await storage.close()
         await engine.dispose()
+        await publisher_engine.dispose()
 
 
 def main() -> None:

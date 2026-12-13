@@ -29,6 +29,7 @@ def test_parses_ids_and_defaults():
         {"allowed_user_ids": ""},  # an empty allowlist would open the bot to everyone
         {"database_url": "postgresql+psycopg2://u:p@h/db"},  # what the old setup.bash wrote
         {"default_timezone": "Mars/Olympus"},
+        {"default_timezone": "Europe"},
         {"default_locale": "de"},
         {"publish_claim_lease_seconds": 50, "telegram_request_timeout_seconds": 30},
     ],

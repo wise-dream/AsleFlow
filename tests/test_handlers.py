@@ -42,11 +42,13 @@ class Harness:
         )
         self.sessions = sessions
 
-    async def send(self, user_id: int, text: str | None = None, **extra: object) -> None:
+    async def send(
+        self, user_id: int, text: str | None = None, *, chat: Chat | None = None, **extra: object
+    ) -> None:
         message = Message(
             message_id=next(_ids),
             date=datetime.now(UTC),
-            chat=Chat(id=user_id, type="private"),
+            chat=chat or Chat(id=user_id, type="private"),
             from_user=User(id=user_id, is_bot=False, first_name=f"op{user_id}", language_code="en"),
             text=text,
             **extra,

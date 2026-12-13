@@ -73,8 +73,9 @@ async def pick_account(
     t: Translator,
     ai: OpenAIService,
 ) -> None:
-    accounts = {a.id: a for a in await list_accounts(session, user.id)}
-    account = accounts.get(int(callback_data.value or 0))
+    accounts = {a.id: a for a in await list_accounts(session, user.id) if a.is_valid}
+    value = callback_data.value or ""
+    account = accounts.get(int(value)) if value.isdigit() else None
     if account is None:
         await callback.answer(t("accounts.not_found"), show_alert=True)
         return
@@ -90,6 +91,9 @@ async def pick_account(
 
 @router.callback_query(NewPostCb.filter(F.action == "manual"))
 async def manual(callback: CallbackQuery, state: FSMContext, t: Translator) -> None:
+    if "account_id" not in await state.get_data():  # a button from a finished dialog
+        await callback.answer(t("newpost.expired"), show_alert=True)
+        return
     await callback.answer()
     await state.set_state(NewPostStates.text)
     await reply(callback, t("newpost.manual.prompt"), cancel_only(t))
@@ -109,6 +113,10 @@ async def manual_text(
         post = await posts.create_post(
             session, user.id, account_id=int(data.get("account_id", 0)), content=message.text or ""
         )
+    except (posts.AccountUnavailableError, posts.ChannelInvalidError) as exc:
+        await state.clear()  # retyping the text cannot fix this
+        await message.answer(t(f"posts.error.{exc.code}"), reply_markup=main_menu(t))
+        return
     except posts.PostError as exc:
         await message.answer(t(f"posts.error.{exc.code}"))
         return
@@ -180,28 +188,47 @@ async def ai_option(
     )
 
 
+# Operators with a generation in flight. One process serves all updates, so an
+# in-memory set is enough to stop repeated taps from starting parallel LLM calls.
+_generating: set[int] = set()
+
+
 @router.callback_query(NewPostCb.filter(F.action == "generate"))
 async def ai_generate(
-    callback: CallbackQuery, state: FSMContext, t: Translator, ai: OpenAIService
+    callback: CallbackQuery,
+    state: FSMContext,
+    session: AsyncSession,
+    t: Translator,
+    ai: OpenAIService,
 ) -> None:
     data = await state.get_data()
     if "topic" not in data:
         await callback.answer(t("newpost.expired"), show_alert=True)
         return
-    await callback.answer()
-    await show(callback, t("newpost.ai.generating"))
-    request = PostRequest(
-        topic=data["topic"],
-        style=Style(data["style"]),
-        length=Length(data["length"]),
-        language=data["language"],
-    )
-    try:
-        result = await ai.generate_post(request)
-    except AIError as exc:
-        logger.warning("AI drafting failed: %s", exc)
-        await show(callback, t(f"ai.error.{exc.code}"), ai_preview(t, can_save=False))
+    operator = callback.from_user.id
+    if operator in _generating:
+        await callback.answer(t("newpost.ai.generating"))
         return
+    _generating.add(operator)
+    try:
+        # Return the pooled connection before a call that can take minutes.
+        await session.commit()
+        await callback.answer()
+        await show(callback, t("newpost.ai.generating"))
+        request = PostRequest(
+            topic=data["topic"],
+            style=Style(data["style"]),
+            length=Length(data["length"]),
+            language=data["language"],
+        )
+        try:
+            result = await ai.generate_post(request)
+        except AIError as exc:
+            logger.warning("AI drafting failed: %s", exc)
+            await show(callback, t(f"ai.error.{exc.code}"), ai_preview(t, can_save=False))
+            return
+    finally:
+        _generating.discard(operator)
     problem = validate_text(result.text)
     await state.update_data(draft=result.text, model=result.model)
     await state.set_state(NewPostStates.preview)

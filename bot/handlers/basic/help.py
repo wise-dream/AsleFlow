@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from aiogram.filters import Command
 from aiogram.types import Message
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.handlers.common import Routes
 from bot.i18n import Translator
@@ -17,10 +18,13 @@ async def help_command(message: Message, t: Translator) -> None:
 
 
 @router.message(Command("ai_status"))
-async def ai_status(message: Message, t: Translator, ai: OpenAIService) -> None:
+async def ai_status(
+    message: Message, session: AsyncSession, t: Translator, ai: OpenAIService
+) -> None:
     if not ai.enabled:
         await message.answer(t("ai.status.disabled"))
         return
+    await session.commit()  # return the pooled connection before a network call
     progress = await message.answer(t("ai.status.checking"))
     ok = await ai.check()
     await progress.edit_text(t("ai.status.ok" if ok else "ai.status.failed", model=ai.model))

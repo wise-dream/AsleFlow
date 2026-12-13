@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator
 from datetime import timedelta
 
 import pytest
+from aiogram.types import Chat
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from sqlalchemy import select
@@ -19,9 +20,10 @@ from bot.keyboards.callbacks import AccountCb, NewPostCb, PostCb, ScheduleCb
 from bot.models import Post, PostSource, PostStatus, SocialAccount
 from bot.notifications import make_notifier
 from bot.services.ai import OpenAIService
-from bot.services.publishing import PostUpdate, PublisherRunner
+from bot.services.publishing import PostUpdate, PublisherRunner, text_length
+from bot.views import PREVIEW_LIMIT, preview
 from db.connection import create_engine, ping
-from tests.fake_telegram import BOT_ID
+from tests.fake_telegram import BOT_ID, Error
 from tests.test_handlers import ALICE, Harness, connected
 
 
@@ -106,7 +108,8 @@ async def test_channel_management(fake_tg, sessions, clock):
     fake_tg.set_member(account.chat_id, BOT_ID, "admin", can_post=True)
     await h.press(ALICE, AccountCb(action="check", id=account.id).pack())
     [acc] = await h.one(select(SocialAccount))
-    assert acc.is_valid is True and acc.title == "Renamed upstream"
+    # Valid again; the name shown in the bot stays the operator's.
+    assert acc.is_valid is True and acc.title == "chan1"
 
     await h.press(ALICE, AccountCb(action="rename", id=account.id).pack())
     await h.send(ALICE, "My channel")
@@ -131,7 +134,7 @@ class CountingPublisher:
         self.cycles = 0
         self.fail_first = fail_first
 
-    async def run_cycle(self) -> None:
+    async def run_cycle(self, *, stopping=None, progress=None) -> None:
         self.cycles += 1
         if self.fail_first and self.cycles == 1:
             raise RuntimeError("database restarted")
@@ -167,3 +170,78 @@ async def test_engine_factory(database_url):
     engine = create_engine(database_url, pool_size=1)
     await ping(engine)
     await engine.dispose()
+
+
+async def test_change_is_kept_when_showing_the_result_fails(fake_tg, sessions, clock):
+    """The operator unschedules a post; Telegram then fails every UI call. The
+    post must stay a draft, or it would still be published."""
+    h = Harness(fake_tg, sessions, clock)
+    account = await connected(h)
+    async with h.sessions() as s, s.begin():
+        post = Post(
+            social_account_id=account.id,
+            topic="t",
+            content="x",
+            status=PostStatus.SCHEDULED,
+            scheduled_time=clock() + timedelta(hours=1),
+            next_attempt_at=clock() + timedelta(hours=1),
+        )
+        s.add(post)
+    fake_tg.script("answerCallbackQuery", Error(400, "Bad Request: query is too old"))
+
+    await h.press(ALICE, PostCb(action="unschedule", id=post.id).pack())
+
+    [stored] = await h.one(select(Post))
+    assert stored.status is PostStatus.DRAFT
+
+
+async def test_group_chats_are_ignored(fake_tg, sessions, clock):
+    h = Harness(fake_tg, sessions, clock)
+    await connected(h)
+    calls = len(fake_tg.calls)
+    await h.send(ALICE, "/posts", chat=Chat(id=-4001, type="supergroup", title="team"))
+    assert len(fake_tg.calls) == calls  # nothing about the operator's posts in a group
+
+
+async def test_stale_write_button_restarts_nothing(fake_tg, sessions, clock):
+    h = Harness(fake_tg, sessions, clock)
+    await connected(h)
+    await h.press(ALICE, NewPostCb(action="manual").pack())  # from a finished dialog
+    assert "expired" in h.alerts()[-1].lower()
+    await h.send(ALICE, "just chatting")
+    assert "did not understand" in h.last_text(ALICE)
+    assert await h.one(select(Post)) == []
+
+
+async def test_inconclusive_rights_check_keeps_the_channel(fake_tg, sessions, clock):
+    h = Harness(fake_tg, sessions, clock)
+    account = await connected(h)
+    fake_tg.script("getChat", Error(429, "Too Many Requests: retry after 5", retry_after=5))
+
+    await h.press(ALICE, AccountCb(action="check", id=account.id).pack())
+
+    [acc] = await h.one(select(SocialAccount))
+    assert acc.is_valid is True
+    assert "did not answer" in h.alerts()[-1]
+
+
+async def test_invalid_channel_cannot_be_scheduled(fake_tg, sessions, clock):
+    h = Harness(fake_tg, sessions, clock)
+    account = await connected(h)
+    async with h.sessions() as s, s.begin():
+        (await s.get(SocialAccount, account.id)).is_valid = False
+        post = Post(social_account_id=account.id, topic="t", content="x")
+        s.add(post)
+
+    await h.press(ALICE, ScheduleCb(id=post.id, preset="now").pack())
+
+    [stored] = await h.one(select(Post))
+    assert stored.status is PostStatus.DRAFT
+    assert "cannot post to this channel" in h.alerts()[-1]
+
+
+def test_preview_budget_counts_utf16_units():
+    text = "😀" * 1000 + "a" * 2000  # 3000 code points, 4000 UTF-16 units
+    cut = preview(text)
+    assert text_length(cut) <= PREVIEW_LIMIT and cut.endswith("…")
+    assert preview("short") == "short"

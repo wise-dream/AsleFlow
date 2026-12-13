@@ -6,13 +6,16 @@ from dataclasses import dataclass
 
 from aiogram import Bot
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import ChatMemberAdministrator, ChatMemberOwner
 
 
 class ChannelCheckError(Exception):
     """`code` is an i18n-friendly reason: not_found, not_channel, bot_not_admin,
-    bot_cannot_post, user_not_admin, user_cannot_post, telegram_error."""
+    bot_cannot_post, user_not_admin, user_cannot_post, telegram_error.
+    `telegram_error` means the check itself failed and proves nothing."""
+
+    INCONCLUSIVE = frozenset({"telegram_error"})
 
     def __init__(self, code: str, detail: str | None = None) -> None:
         super().__init__(code if detail is None else f"{code}: {detail}")
@@ -33,8 +36,10 @@ async def verify_channel(bot: Bot, chat_id: int, user_telegram_id: int) -> Chann
     trusted a forwarded message and checked neither."""
     try:
         chat = await bot.get_chat(chat_id)
-    except TelegramAPIError as exc:
+    except (TelegramBadRequest, TelegramForbiddenError) as exc:
         raise ChannelCheckError("not_found", str(exc)) from exc
+    except TelegramAPIError as exc:  # timeout, flood control, 5xx: says nothing
+        raise ChannelCheckError("telegram_error", str(exc)) from exc
     if chat.type != ChatType.CHANNEL:
         raise ChannelCheckError("not_channel")
 
